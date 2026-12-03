@@ -1,0 +1,147 @@
+# PLAN.md — Analytics-System Rebuild
+
+Status: **draft for review — no implementation code written yet.**
+
+## 0. What exists today (read in full before writing this)
+
+**Hosting / entry point.** Railway, one worker process (`Procfile`: `worker: python signal_bot.py`), no Dockerfile. `signal_bot.py::main()` posts the win-rate board, then either runs the betting loop in a background thread while `invite_tracker.py` holds a second `discord.Client` gateway connection in the foreground (if a bot token + guild + reward role are configured), or just runs the betting loop alone. **There are no slash commands anywhere today.** The "bot" is one-way Discord *webhook* posts; `invite_tracker.py` is the only two-way gateway client, and it only listens to member/invite events — no commands.
+
+**`betting_loop()`** runs every 30 min (`SCAN_INTERVAL_SECONDS`):
+1. `run_scan()` — The Odds API, 7 soccer leagues, `h2h` market, region `us`. Finds pure arbitrage (no-vig implied probs summing < 1) and "value bets" (sharp-book no-vig fair price vs. any book's offered price, edge ≥ 3%). Dedup is an **in-memory, unpersisted** `set` — cleared at 5000 entries, wiped on every restart.
+2. `run_soccer_scan()` — the real product. For 8 football-data.org competitions, builds a from-scratch ensemble (Poisson+Dixon-Coles grid, independent Elo ladder, recent-form PPG), averages the three, shrinks toward the league base rate, and posts one embed per match ~2h before kickoff. Free tier gets the embed with the actual tip and "Why" reasoning redacted; Silver/Gold get it in full. Records the tip as "pending" for later settlement. Same unpersisted-dedup caveat as above.
+3. `run_settlement_scan()` — polls football-data.org for finished pending matches, settles on **regular time** (90', not ET/pens), updates a flat-1%-stake running profit in a JSON file, posts a result card, rebuilds the win-rate board message (delete + repost).
+4. `run_daily_specials()` — once/day: free "Lock of the Day" teaser, Gold parlay (top-3 legs), Gold "bankroll builder" (top-4 safer singles).
+
+**Model (`soccer_model.py`, pure Python — no numpy/pandas/sklearn/pytorch anywhere in the repo):**
+- Recency-weighted (0.93 decay/game), shrinkage-regularized (toward league averages, 4 pseudo-matches) goals-for/against rates, split home/away for club leagues, pooled for national-team tournaments.
+- Poisson goal grid + a hand-set Dixon-Coles low-score correction (`DC_RHO = -0.10`, not fit from data).
+- An independent sequential Elo ladder (hand-set K, home-adv, draw curve).
+- An independent recent-form (PPG) model.
+- Unweighted average of the three, then a hand-set `CALIBRATION_ALPHA = 0.3` shrink toward the empirical base rate, "tuned on 4 leagues' 2025 seasons" by eyeballing `backtest.py`'s own output.
+- `strongest_tip()` always picks the single highest-probability qualifying market (fair odds ≥ 1.50) — **there is no check against a real bookmaker price anywhere in this pipeline.** It's a probability threshold, not an EV calculation.
+
+**The critical structural fact:** the odds-API scanner (`run_scan`, real EV math, no predictive model) and the football-data.org soccer model (`run_soccer_scan`, a real predictive model, no real bookmaker price) are **two parallel, never-joined systems.** Neither one today does what the brief asks for — "model probability vs. implied probability, posted only above an edge threshold" — on the same match at the same time. Building that join is the single most important piece of new logic, not a tuning tweak.
+
+Also worth being honest about: `CALIBRATION_ALPHA`, `DC_RHO`, `ELO_K`, `PREMIUM_THRESHOLD`, `EV_THRESHOLD`, `MIN_TIP_ODDS` are all single hand-picked constants, informally tuned by eyeballing the same backtest script they're graded on. That's close to the exact overfitting trap the brief warns against avoiding — I'm treating the current values as a starting *prior*, not as validated parameters, and will re-derive them with a proper walk-forward train/validate split in Phase 2.
+
+**No UFC anything exists.** All UFC ingestion/features/models are net new.
+
+**Persistence:** two flat JSON files on a Railway volume (`STATE_DIR`, default `/data`) — `results_state.json` (pending/settled tips, weekly/all-time W-L + profit%, win-rate-board message id) and `invites.json` (per-inviter retained-invite counts). **No database. No raw-data archive at all.** Odds/fixtures/results are fetched live every scan and never stored — there's no odds-history table, no raw-snapshot log, nothing to retrain from except re-hitting football-data.org from scratch.
+
+**Discord features today:** one-way webhook posts to #arb, #value, #free-picks, #silver, #gold, per-competition channels, #hit-history, #win-rate-tracker, plus daily-lock/parlay/bankroll webhooks. No slash commands, no admin commands, no bankroll tracking, **no responsible-gambling disclaimer text anywhere** — worth flagging since the brief explicitly wants one on every pick and it's currently absent.
+
+**Env vars (all read directly from the process env — no `.env` file exists):** `ODDS_API_KEY`, `ARB_WEBHOOK`, `VAL_WEBHOOK`, `FREE_WEBHOOK`, `SILVER_WEBHOOK`, `GOLD_WEBHOOK`, `HIT_HISTORY_WEBHOOK`, `DAILY_LOCK_WEBHOOK`, `PARLAY_WEBHOOK`, `BANKROLL_WEBHOOK`, `WIN_RATE_WEBHOOK`, `FOOTBALL_DATA_API_KEY`/`FD_API_KEY`, `BANNER_PATH`, `COMP_{PL,PD,SA,BL1,FL1,CL,WC}_WEBHOOK` (optional), `RESET_STATE` (one-shot), `DISCORD_BOT_TOKEN`, `GUILD_ID`, `INVITE_REWARD_ROLE_ID`, `INVITE_THRESHOLD`, `INVITE_ANNOUNCE_CHANNEL_ID`, `STATE_DIR`.
+
+**Dependencies:** `requests`, `discord.py`. That's the whole list. **No tests exist.**
+
+---
+
+## 1. Keep, replace, net-new
+
+**Keep (port, don't rewrite from scratch):**
+- The Odds API client pattern (`fetch_odds`) → becomes `ingestion/odds_api.py`.
+- The football-data.org client (`fd_get`, `get_finished_matches` w/ season fallback, `get_scheduled_matches`, `get_match_result` w/ regular-time settlement, 429→backoff) → becomes `ingestion/football_data.py`. Its backoff (flat 60s sleep) gets hardened to exponential+jitter, but the logic is sound.
+- Poisson+Dixon-Coles / Elo / recent-form as **baselines** — this is exactly what the brief asks for ("baselines first"). Rewritten to read from stored point-in-time data instead of re-deriving from a live API call every time, and re-fit honestly (see below) instead of hand-tuned.
+- The backtest harness's walk-forward discipline (rebuild team stats from strictly-prior matches each step) → generalizes into `backtest/walkforward.py`, extended with log loss and CLV (today's script has neither, since no closing-line data is stored anywhere).
+- The embed visual language (color-coded, fielded, VIP-locked "Why" section, confidence-tier coloring) → restyled into the new `#picks` format, logic moved to `bot/formatting.py`.
+- The win-rate-board / result-card / weekly-recap concepts → generalized into `/record` and a real weekly P/L chart, backed by Postgres instead of delete-and-repost-a-JSON-file.
+- `invite_tracker.py` as-is (unrelated to analytics, just fixed last session) — folded into the new bot process as one more command/event module rather than its own gateway connection.
+- `discord.py` as the framework (explicitly allowed by the brief).
+
+**Replace:**
+- Flat JSON state → PostgreSQL/Supabase (see schema sketch below). This is the single biggest structural change and the one that unlocks everything else — retraining, CLV, true point-in-time backtesting instead of re-deriving history from a live API on every run.
+- In-memory unpersisted dedup sets → a DB-backed `picks` table with a uniqueness constraint, so a restart can't silently double-post or forget what it already posted.
+- Hand-tuned constants → re-derived from a proper walk-forward fit/validation split, reported honestly even if the honest answer is "no better than the current guess."
+- The two disconnected pipelines → one unified EV pathway: model probability (baseline or deep) vs. a real bookmaker price (LVBet first, market-average/sharp as the comparison), posted only above an edge threshold, with Kelly sizing and a confidence tier. This replaces both `find_value_bets` (real EV math, no real model) and `strongest_tip` (real model, no real market price).
+- Pure webhook posting → a real `discord.py` `Bot` with an app-command tree. Webhooks stay fine for the automatic `#picks` firehose (no reason to change that); slash commands run on the same bot process/gateway connection instead of a second one.
+- No Dockerfile → Dockerfile + `docker-compose.yml` (app + Postgres) for local dev. Railway can deploy straight from a Dockerfile, so this doesn't force a host migration — flagged as an open question below in case you'd rather move hosts anyway.
+
+**Net new:** UFC ingestion/features/models end-to-end; API-Football and Understat/FBref xG ingestion; a UFCStats.com scraper; PyTorch MLP + sequence models; real isotonic/Platt calibration; the whole self-learning loop (retrain scheduling, champion/challenger promotion, drift monitoring + auto-pause, model registry + rollback, self-tuned edge/stake within admin-set bounds); Kelly staking (today is flat 1%); confidence tiers as a first-class concept; `/picks /match /fighter /record /model /bankroll` + admin commands; a weekly P/L chart image; the responsible-gambling disclaimer; the plugin structure for future sports.
+
+---
+
+## 2. New architecture
+
+```
+ingestion/
+  base.py              # shared fetch() -> validate() -> store() interface, HTTP session, caching, backoff
+  odds_api.py          # The Odds API — ported
+  football_data.py     # football-data.org — ported
+  api_football.py       # API-Football — new (lineups/injuries; football-data.org's free tier lacks these)
+  understat_fbref.py    # xG scraping — new
+  ufcstats.py            # UFC fight-stat scraper — new
+  lvbet.py               # LVBet odds — new, pending a coverage check (see Open Questions)
+features/
+  pointintime.py        # shared "as-of" feature materialization + the leakage-guard the tests hook into
+  football.py            # Elo/Glicko, rolling xG for/against, form, rest days, home/away, lineup/injury flags, odds-as-feature
+  ufc.py                  # fighter Elo, striking/grappling rates, reach/age gap, activity, weight-class change, finish rates
+models/
+  baselines/
+    football_poisson_elo.py   # ported ensemble, re-fit honestly
+    football_logreg.py
+    ufc_logreg.py
+  deep/
+    football_mlp.py / football_seq.py
+    ufc_mlp.py / ufc_seq.py
+  calibration.py          # isotonic / Platt
+  registry.py             # versioning, champion/challenger, rollback
+backtest/
+  walkforward.py          # generalized point-in-time engine (ported discipline from backtest.py)
+  metrics.py               # log loss, Brier, calibration curve, ROI, CLV
+bot/
+  client.py                # one discord.py Bot — merges today's webhook posting + invite_tracker's gateway client
+  commands/                 # picks.py, match.py, fighter.py, record.py, model.py, bankroll.py, admin.py
+  formatting.py             # embed builders, ported from soccer_model's format_* functions
+scheduler/
+  jobs.py                   # odds/fixtures every 15 min on match days, results post-event, stats daily, weekly retrain
+db/
+  models.py, migrations/    # SQLAlchemy + Alembic
+tests/
+  test_leakage.py, test_ev_math.py, test_kelly.py, test_scrapers/<fixtures>.py, ...
+```
+
+### Database schema sketch (full DDL comes as a Phase 1 migration, not here)
+
+- `raw_snapshots` — source, sport, endpoint, raw JSON blob, `fetched_at` (so reprocessing doesn't need a re-fetch if parsing logic improves).
+- `odds_history` — event_id, bookmaker, market, outcome, price, `observed_at`, append-only. This is the whole CLV backbone — it does not exist today in any form.
+- `fixtures` / `results` — cleaned/normalized, one row per event.
+- `team_stats` / `fighter_stats` — point-in-time feature snapshots keyed by `as_of` date, so a backtest can never see a feature computed from the future.
+- `picks` — sport, event_id, market, model_version, model_prob, book_price, book_name, edge, kelly_stake, tier, posted_at, discord_message_id. Unique constraint on (event_id, market) replaces the in-memory dedup set.
+- `settlements` — pick_id, outcome, closing_price, CLV, profit_units, settled_at.
+- `models` — id, sport, family, version, trained_at, train_window, metrics JSON, status (`shadow`/`champion`/`retired`), artifact_path.
+- `retrain_runs` — model_id, started_at, finished_at, result, promoted bool.
+- `drift_alerts` — metric, value, threshold, triggered_at, action_taken.
+- `config` — key/value, admin-tunable edge/stake bounds, updated_by/at.
+- `bankroll` + `bankroll_ledger` — optional per-user tracking.
+
+---
+
+## 3. Roadmap
+
+**Phase 1 — Data pipeline.** Postgres schema + migrations, Dockerfile + compose (app + Postgres), ingestion modules for all five sources (Odds API and football-data.org ported; API-Football, Understat/FBref, UFCStats.com net new), scheduler skeleton (15-min odds/fixtures on match days, post-event results, daily stats), raw-snapshot + cleaned-table storage, odds history with timestamps. Resolves the LVBet-coverage and UFCStats.com-robots.txt open questions below as its first concrete steps. **Deliverable:** data visibly flowing into Postgres on schedule, inspectable, zero models yet.
+
+**Phase 2 — Features, baselines, backtest.** Point-in-time feature tables for both sports, leakage tests, Elo/Poisson + logistic-regression baselines, the generalized walk-forward backtester reporting log loss / Brier / calibration plot / ROI / CLV. **Deliverable: honest backtest numbers for baselines only**, shown to you before any deep-learning work starts — if a baseline shows no edge after costs, that gets reported as-is.
+
+**Phase 3 — Deep models.** PyTorch MLP + sequence model (LSTM/Transformer) for both sports, isotonic/Platt calibration, walk-forward comparison against the Phase 2 baselines. A deep model ships only if it beats its baseline out-of-sample on the same backtest; otherwise the baseline stays live and that result gets reported honestly.
+
+**Phase 4 — Self-learning loop.** Settlement + CLV capture (needs Phase 1's odds-history table), model registry with versioning + one-command rollback, scheduled retraining (weekly + on-demand), champion/challenger promotion gate (log loss + CLV on a held-out recent window), drift monitoring with admin-channel alerts and auto-pause past threshold, self-tuned edge/stake bounded by your config limits.
+
+**Phase 5 — Discord features.** Replace pure webhook posting with a `discord.py` `Bot` + app-command tree (merging `invite_tracker`'s gateway connection into the same process instead of running two). `#picks` auto-posts with Kelly stake, confidence tier, and the disclaimer on every message. `/picks /match /fighter /record /model /bankroll` + admin commands (force retrain, pause/resume, change thresholds, scraper health). Weekly recap with a real P/L chart image. Health-check command.
+
+**Cross-cutting, woven through every phase rather than bolted on at the end:** Docker from Phase 1 (Postgres needs a container locally anyway); leakage tests land in Phase 2 alongside the features they guard; EV-math and Kelly tests land in Phase 4–5 once that logic is finalized; each scraper gets its fixture-based parser test the same phase it's written in; structured logging + the health-check command start in Phase 1 and extend in Phase 5; `.env.example` lands in Phase 1; `README.md` grows every phase and is finalized in Phase 5.
+
+I'll commit at the end of each phase with a summary and show you the backtest results before moving on, per your instructions.
+
+---
+
+## 4. Open questions / risks (flagging now rather than assuming)
+
+1. **LVBet coverage (unverified).** I haven't yet confirmed The Odds API lists LVBet among its bookmakers for any region. If it doesn't, "main bookmaker LVBet" can't be sourced via that API and the options are: (a) a dedicated LVBet scraper, built only after checking their robots.txt/ToS per your own scraper rules, or (b) treat LVBet as aspirational for now and use market-average/sharp consensus as the real EV baseline, adding LVBet prices once a legitimate source is confirmed. First concrete task of Phase 1 either way.
+2. **football-data.org vs. API-Football.** The current integration (football-data.org, free tier) already works for fixtures/results across 8 competitions. API-Football would add lineups/injuries that football-data.org's free tier doesn't expose — needed for the "lineup and injury flags" feature. Plan: keep football-data.org for fixtures/results, add API-Football specifically for lineup/injury data, and flag plainly if that turns out to need a paid tier.
+3. **UFCStats.com has no official API** — confirmed scraper-only. Its robots.txt/rate-limiting gets checked before any scraper code is written, per your own rule.
+4. **Hosting.** Currently Railway, no Dockerfile. Adding a Dockerfile doesn't force a host change (Railway deploys from Dockerfiles directly) — flagging in case you'd rather move hosts while rebuilding anyway, but my default is to stay on Railway.
+5. **Scope.** This is a genuinely multi-week rebuild — two new sports, two new scrapers, two baseline model families, two deep-learning model families, a full retrain/promote/rollback/drift loop, and a full slash-command bot. Each phase above is realistically its own multi-session effort; I'll report and commit after each one rather than attempt to compress this.
+
+---
+
+**Waiting on your review of this plan before writing any code**, per your instructions. Anything you want changed — scope cut from a phase, a different hosting target, a different priority order — tell me now and I'll revise before Phase 1 starts.
