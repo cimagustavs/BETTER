@@ -2,6 +2,12 @@
 was used (by diffing invite use-counts), tallies invites per inviter, and grants a reward role
 once an inviter reaches the threshold (default: 5 invites -> VIP Silver).
 
+"Invites" here means *retained* invites: a join increments the inviter's count, but if that
+invitee later leaves, the count is decremented back. This needs a persisted invitee->inviter
+map (the invite-diff trick that attributes a join only works at join time, not on leave). A
+reward already granted is never clawed back if the count later dips below threshold — only
+future reward eligibility depends on the live count.
+
 Requires the privileged Server Members intent (enable it in the Discord Developer Portal).
 Runs on its own gateway connection; the betting poller runs in a separate thread.
 """
@@ -19,20 +25,26 @@ STATE_DIR = os.environ.get("STATE_DIR", "/data")
 INVITE_STATE_PATH = os.path.join(STATE_DIR, "invites.json")
 
 
-def _load_counts():
+def _load_state():
     try:
         with open(INVITE_STATE_PATH) as f:
-            return json.load(f)
+            data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return {}
+        data = {}
+    # Back-compat: older deploys persisted a flat {inviter_id: count} dict at the top level.
+    if "counts" not in data:
+        data = {"counts": data}
+    data.setdefault("counts", {})
+    data.setdefault("invitees", {})  # invitee_id (str) -> inviter_id credited for them
+    return data
 
 
-def _save_counts(counts):
+def _save_state(state):
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         tmp = INVITE_STATE_PATH + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(counts, f)
+            json.dump(state, f)
         os.replace(tmp, INVITE_STATE_PATH)
     except OSError as e:
         print(f"[invites] save failed (is STATE_DIR a writable volume?): {e}")
@@ -45,7 +57,9 @@ def run_invite_bot(token):
 
     client = discord.Client(intents=intents)
     cache = {}                  # invite code -> uses (snapshot)
-    counts = _load_counts()     # inviter_id (str) -> retained invite count
+    state = _load_state()
+    counts = state["counts"]       # inviter_id (str) -> retained invite count
+    invitees = state["invitees"]   # invitee_id (str) -> inviter_id credited for them
 
     async def refresh_cache(guild):
         try:
@@ -93,7 +107,8 @@ def run_invite_bot(token):
 
         key = str(inviter.id)
         counts[key] = counts.get(key, 0) + 1
-        _save_counts(counts)
+        invitees[str(member.id)] = key
+        _save_state(state)
         n = counts[key]
 
         role = member.guild.get_role(INVITE_REWARD_ROLE_ID)
@@ -121,5 +136,26 @@ def run_invite_bot(token):
                         )
                 except discord.Forbidden:
                     print("[invites] missing permission / role hierarchy to assign reward role")
+
+    @client.event
+    async def on_member_remove(member):
+        if member.guild.id != GUILD_ID or member.bot:
+            return
+        inviter_key = invitees.pop(str(member.id), None)
+        if inviter_key is None:
+            return  # joined before this tracker ran, or inviter couldn't be attributed
+
+        counts[inviter_key] = max(0, counts.get(inviter_key, 0) - 1)
+        _save_state(state)
+        n = counts[inviter_key]
+
+        log_ch = member.guild.get_channel(int(ANNOUNCE_CHANNEL_ID)) if ANNOUNCE_CHANNEL_ID else None
+        if log_ch:
+            inviter_member = member.guild.get_member(int(inviter_key))
+            inviter_name = inviter_member.display_name if inviter_member else "their inviter"
+            await log_ch.send(
+                f"📉 {member.display_name} left — **{inviter_name}**'s retained invites "
+                f"now **{n}/{INVITE_THRESHOLD}**"
+            )
 
     client.run(token, log_handler=None)
