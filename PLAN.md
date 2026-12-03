@@ -52,7 +52,7 @@ Also worth being honest about: `CALIBRATION_ALPHA`, `DC_RHO`, `ELO_K`, `PREMIUM_
 - Flat JSON state → PostgreSQL/Supabase (see schema sketch below). This is the single biggest structural change and the one that unlocks everything else — retraining, CLV, true point-in-time backtesting instead of re-deriving history from a live API on every run.
 - In-memory unpersisted dedup sets → a DB-backed `picks` table with a uniqueness constraint, so a restart can't silently double-post or forget what it already posted.
 - Hand-tuned constants → re-derived from a proper walk-forward fit/validation split, reported honestly even if the honest answer is "no better than the current guess."
-- The two disconnected pipelines → one unified EV pathway: model probability (baseline or deep) vs. a real bookmaker price (LVBet first, market-average/sharp as the comparison), posted only above an edge threshold, with Kelly sizing and a confidence tier. This replaces both `find_value_bets` (real EV math, no real model) and `strongest_tip` (real model, no real market price).
+- The two disconnected pipelines → one unified EV pathway: model probability (baseline or deep) vs. a real bookmaker price (The Odds API's `eu`-region sharp/market-average books — LVBet is out of scope, see below), posted only above an edge threshold, with Kelly sizing and a confidence tier. This replaces both `find_value_bets` (real EV math, no real model) and `strongest_tip` (real model, no real market price).
 - Pure webhook posting → a real `discord.py` `Bot` with an app-command tree. Webhooks stay fine for the automatic `#picks` firehose (no reason to change that); slash commands run on the same bot process/gateway connection instead of a second one.
 - No Dockerfile → Dockerfile + `docker-compose.yml` (app + Postgres) for local dev. Railway can deploy straight from a Dockerfile, so this doesn't force a host migration — flagged as an open question below in case you'd rather move hosts anyway.
 
@@ -70,7 +70,6 @@ ingestion/
   api_football.py       # API-Football — new (lineups/injuries; football-data.org's free tier lacks these)
   understat_fbref.py    # xG scraping — new
   ufcstats.py            # UFC fight-stat scraper — new
-  lvbet.py               # LVBet odds — new, pending a coverage check (see Open Questions)
 features/
   pointintime.py        # shared "as-of" feature materialization + the leakage-guard the tests hook into
   football.py            # Elo/Glicko, rolling xG for/against, form, rest days, home/away, lineup/injury flags, odds-as-feature
@@ -118,7 +117,7 @@ tests/
 
 ## 3. Roadmap
 
-**Phase 1 — Data pipeline.** Postgres schema + migrations, Dockerfile + compose (app + Postgres), ingestion modules for all five sources (Odds API and football-data.org ported; API-Football, Understat/FBref, UFCStats.com net new), scheduler skeleton (15-min odds/fixtures on match days, post-event results, daily stats), raw-snapshot + cleaned-table storage, odds history with timestamps. Resolves the LVBet-coverage and UFCStats.com-robots.txt open questions below as its first concrete steps. **Deliverable:** data visibly flowing into Postgres on schedule, inspectable, zero models yet.
+**Phase 1 — Data pipeline.** Postgres schema + migrations, Dockerfile + compose (app + Postgres), ingestion modules for all five sources (Odds API and football-data.org ported; API-Football, Understat/FBref, UFCStats.com net new), scheduler skeleton (15-min odds/fixtures on match days, post-event results, daily stats), raw-snapshot + cleaned-table storage, odds history with timestamps. Resolves the UFCStats.com-robots.txt open question below as its first concrete step. **Deliverable:** data visibly flowing into Postgres on schedule, inspectable, zero models yet.
 
 **Phase 2 — Features, baselines, backtest.** Point-in-time feature tables for both sports, leakage tests, Elo/Poisson + logistic-regression baselines, the generalized walk-forward backtester reporting log loss / Brier / calibration plot / ROI / CLV. **Deliverable: honest backtest numbers for baselines only**, shown to you before any deep-learning work starts — if a baseline shows no edge after costs, that gets reported as-is.
 
@@ -136,7 +135,7 @@ I'll commit at the end of each phase with a summary and show you the backtest re
 
 ## 4. Open questions / risks (flagging now rather than assuming)
 
-1. **LVBet coverage (unverified).** I haven't yet confirmed The Odds API lists LVBet among its bookmakers for any region. If it doesn't, "main bookmaker LVBet" can't be sourced via that API and the options are: (a) a dedicated LVBet scraper, built only after checking their robots.txt/ToS per your own scraper rules, or (b) treat LVBet as aspirational for now and use market-average/sharp consensus as the real EV baseline, adding LVBet prices once a legitimate source is confirmed. First concrete task of Phase 1 either way.
+1. **~~LVBet coverage~~ — resolved: dropped.** Checked and there's no public LVBet developer/affiliate odds API (their feed runs through a B2B platform supplier, BetConstruct/FeedConstruct, licensed to the operator, not exposed to outside developers), and LVBet doesn't appear in The Odds API's bookmaker list under any region. You confirmed LVBet isn't needed, so the EV pathway's bookmaker-price side is just The Odds API's `eu`-region sharp/market-average consensus — no scraper, no single "main book" dependency.
 2. **football-data.org vs. API-Football.** The current integration (football-data.org, free tier) already works for fixtures/results across 8 competitions. API-Football would add lineups/injuries that football-data.org's free tier doesn't expose — needed for the "lineup and injury flags" feature. Plan: keep football-data.org for fixtures/results, add API-Football specifically for lineup/injury data, and flag plainly if that turns out to need a paid tier.
 3. **UFCStats.com has no official API** — confirmed scraper-only. Its robots.txt/rate-limiting gets checked before any scraper code is written, per your own rule.
 4. **Hosting.** Currently Railway, no Dockerfile. Adding a Dockerfile doesn't force a host change (Railway deploys from Dockerfiles directly) — flagging in case you'd rather move hosts while rebuilding anyway, but my default is to stay on Railway.
