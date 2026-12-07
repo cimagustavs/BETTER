@@ -56,7 +56,7 @@ Also worth being honest about: `CALIBRATION_ALPHA`, `DC_RHO`, `ELO_K`, `PREMIUM_
 - Pure webhook posting → a real `discord.py` `Bot` with an app-command tree. Webhooks stay fine for the automatic `#picks` firehose (no reason to change that); slash commands run on the same bot process/gateway connection instead of a second one.
 - No Dockerfile → Dockerfile + `docker-compose.yml` (app + Postgres) for local dev. Railway can deploy straight from a Dockerfile, so this doesn't force a host migration — flagged as an open question below in case you'd rather move hosts anyway.
 
-**Net new:** UFC ingestion/features/models end-to-end; API-Football and Understat/FBref xG ingestion; a UFCStats.com scraper; PyTorch MLP + sequence models; real isotonic/Platt calibration; the whole self-learning loop (retrain scheduling, champion/challenger promotion, drift monitoring + auto-pause, model registry + rollback, self-tuned edge/stake within admin-set bounds); Kelly staking (today is flat 1%); confidence tiers as a first-class concept; `/picks /match /fighter /record /model /bankroll` + admin commands; a weekly P/L chart image; the responsible-gambling disclaimer; the plugin structure for future sports.
+**Net new:** UFC ingestion/features/models end-to-end; API-Football ingestion (lineups/injuries); a UFCStats.com scraper; PyTorch MLP + sequence models; real isotonic/Platt calibration; the whole self-learning loop (retrain scheduling, champion/challenger promotion, drift monitoring + auto-pause, model registry + rollback, self-tuned edge/stake within admin-set bounds); Kelly staking (today is flat 1%); confidence tiers as a first-class concept; `/picks /match /fighter /record /model /bankroll` + admin commands; a weekly P/L chart image; the responsible-gambling disclaimer; the plugin structure for future sports.
 
 ---
 
@@ -68,11 +68,10 @@ ingestion/
   odds_api.py          # The Odds API — ported
   football_data.py     # football-data.org — ported
   api_football.py       # API-Football — new (lineups/injuries; football-data.org's free tier lacks these)
-  understat_fbref.py    # xG scraping — new
   ufcstats.py            # UFC fight-stat scraper — new
 features/
   pointintime.py        # shared "as-of" feature materialization + the leakage-guard the tests hook into
-  football.py            # Elo/Glicko, rolling xG for/against, form, rest days, home/away, lineup/injury flags, odds-as-feature
+  football.py            # Elo/Glicko, form, rest days, home/away, lineup/injury flags, odds-as-feature (no xG — dropped, see Open Questions)
   ufc.py                  # fighter Elo, striking/grappling rates, reach/age gap, activity, weight-class change, finish rates
 models/
   baselines/
@@ -117,7 +116,7 @@ tests/
 
 ## 3. Roadmap
 
-**Phase 1 — Data pipeline.** Postgres schema + migrations, Dockerfile + compose (app + Postgres), ingestion modules for all five sources (Odds API and football-data.org ported; API-Football, Understat/FBref, UFCStats.com net new), scheduler skeleton (15-min odds/fixtures on match days, post-event results, daily stats), raw-snapshot + cleaned-table storage, odds history with timestamps. Resolves the UFCStats.com-robots.txt open question below as its first concrete step. **Deliverable:** data visibly flowing into Postgres on schedule, inspectable, zero models yet.
+**Phase 1 — Data pipeline.** Postgres schema + migrations, Dockerfile + compose (app + Postgres), ingestion modules for four sources (Odds API and football-data.org ported; API-Football and UFCStats.com net new — no xG source, see Open Questions), scheduler skeleton (15-min odds/fixtures on match days, post-event results, daily stats), raw-snapshot + cleaned-table storage, odds history with timestamps. **Deliverable:** data visibly flowing into Postgres on schedule, inspectable, zero models yet.
 
 **Phase 2 — Features, baselines, backtest.** Point-in-time feature tables for both sports, leakage tests, Elo/Poisson + logistic-regression baselines, the generalized walk-forward backtester reporting log loss / Brier / calibration plot / ROI / CLV. **Deliverable: honest backtest numbers for baselines only**, shown to you before any deep-learning work starts — if a baseline shows no edge after costs, that gets reported as-is.
 
@@ -137,9 +136,10 @@ I'll commit at the end of each phase with a summary and show you the backtest re
 
 1. **~~LVBet coverage~~ — resolved: dropped.** Checked and there's no public LVBet developer/affiliate odds API (their feed runs through a B2B platform supplier, BetConstruct/FeedConstruct, licensed to the operator, not exposed to outside developers), and LVBet doesn't appear in The Odds API's bookmaker list under any region. You confirmed LVBet isn't needed, so the EV pathway's bookmaker-price side is just The Odds API's `eu`-region sharp/market-average consensus — no scraper, no single "main book" dependency.
 2. **football-data.org vs. API-Football.** The current integration (football-data.org, free tier) already works for fixtures/results across 8 competitions. API-Football would add lineups/injuries that football-data.org's free tier doesn't expose — needed for the "lineup and injury flags" feature. Plan: keep football-data.org for fixtures/results, add API-Football specifically for lineup/injury data, and flag plainly if that turns out to need a paid tier.
-3. **UFCStats.com has no official API** — confirmed scraper-only. Its robots.txt/rate-limiting gets checked before any scraper code is written, per your own rule.
-4. **Hosting.** Currently Railway, no Dockerfile. Adding a Dockerfile doesn't force a host change (Railway deploys from Dockerfiles directly) — flagging in case you'd rather move hosts while rebuilding anyway, but my default is to stay on Railway.
-5. **Scope.** This is a genuinely multi-week rebuild — two new sports, two new scrapers, two baseline model families, two deep-learning model families, a full retrain/promote/rollback/drift loop, and a full slash-command bot. Each phase above is realistically its own multi-session effort; I'll report and commit after each one rather than attempt to compress this.
+3. **UFCStats.com has no official API** — confirmed scraper-only. Checked: `robots.txt` is `User-agent: *, Allow: /`, no Cloudflare or other bot-challenge in front of it. Clear to scrape, self-rate-limited.
+4. **~~xG (Understat/FBref)~~ — resolved: dropped.** Checked and both sites sit behind an active Cloudflare bot-challenge (even `robots.txt` returns a JS challenge page, not content). FBref's parent site, Sports Reference, also has a written policy requiring express permission for automated access that could affect performance and for building a product from their data — exactly what this bot is. Looked at paid alternatives (Sportmonks ~€24-50/mo with an xG add-on but coverage only back to 2024/25 season; TheStatsAPI ~$50/mo, less established; Opta/StatsPerform enterprise-only, no public pricing). You chose to drop xG entirely rather than pay for any of them. Football features ship without it — Elo/Poisson/form don't depend on it — and it's not blocking anything else.
+5. **Hosting.** Currently Railway, no Dockerfile. Adding a Dockerfile doesn't force a host change (Railway deploys from Dockerfiles directly) — flagging in case you'd rather move hosts while rebuilding anyway, but my default is to stay on Railway.
+6. **Scope.** This is a genuinely multi-week rebuild — two new sports, a new scraper, two baseline model families, two deep-learning model families, a full retrain/promote/rollback/drift loop, and a full slash-command bot. Each phase above is realistically its own multi-session effort; I'll report and commit after each one rather than attempt to compress this.
 
 ---
 
