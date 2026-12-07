@@ -1,0 +1,121 @@
+"""Phase 4's "Settlement" box: result + closing odds + CLV. For every Pick whose fixture has
+finished and that hasn't been settled yet, determines hit/miss, computes profit at the price the
+pick was actually posted at (flat-stake units -- Kelly sizing is a separate, later concern; this
+just grades the pick itself), and resolves CLV (closing price minus the price taken, in implied-
+probability terms, per `Settlement.clv`'s own docstring in db/models.py) from `odds_history` where
+a closing price was actually captured.
+
+`Pick.market` is expected to name the SPECIFIC bettable outcome ("home_win", "draw", "away_win",
+"btts_yes", "btts_no", "over_2.5", "under_2.5", ...), not a market group -- consistent with
+`Pick`'s own uniqueness constraint being (sport, event_id, market). `Pick.event_id` is expected to
+be the Fixture's own `source_event_id` (the id space `Fixture`/`Result`/`features.pointintime` use
+throughout), not The Odds API's event id -- `ingestion/event_linking.py` bridges the two only when
+resolving a closing price.
+
+Only the "h2h" (1X2) market has ANY odds_history at all right now (`ingestion/odds_api.py` only
+ingests that market, per PLAN.md's bookmaker-price scope) -- CLV is therefore only ever computed
+for home_win/draw/away_win picks. Every other market still gets hit/miss + profit_units settled
+(the pick's own `book_price` is enough for that), just with `closing_price`/`clv` left None,
+exactly as `Settlement.clv`'s own docstring says: "None if no closing line captured."
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from db.models import Fixture, OddsHistory, Pick, Result, Settlement
+from ingestion.event_linking import find_event_id, h2h_outcome_name
+from logging_setup import get_logger
+
+logger = get_logger(__name__)
+
+
+def _market_hit(market: str, result: Result) -> bool | None:
+    """True/False for a market this settlement logic knows how to grade; None for one it
+    doesn't recognize (logged, never silently scored wrong)."""
+    if market == "home_win":
+        return result.home_score > result.away_score
+    if market == "draw":
+        return result.home_score == result.away_score
+    if market == "away_win":
+        return result.home_score < result.away_score
+    if market == "btts_yes":
+        return result.home_score > 0 and result.away_score > 0
+    if market == "btts_no":
+        return not (result.home_score > 0 and result.away_score > 0)
+    if market.startswith("over_") or market.startswith("under_"):
+        try:
+            threshold = float(market.split("_", 1)[1])
+        except ValueError:
+            return None
+        total = result.home_score + result.away_score
+        return total > threshold if market.startswith("over_") else total < threshold
+    return None
+
+
+def _closing_price(db: Session, pick: Pick, fixture: Fixture) -> float | None:
+    """The same bookmaker's own last-observed h2h price for this pick's specific outcome, at or
+    before kickoff -- None if the market isn't h2h, the event never got linked, or no closing
+    observation was captured (e.g. ingestion started after this fixture's odds stopped moving)."""
+    outcome_name = h2h_outcome_name(pick.market, fixture.home_name, fixture.away_name)
+    if outcome_name is None:
+        return None  # not a market odds_history tracks at all (see module docstring)
+
+    event_id = find_event_id(db, pick.sport, fixture.home_name, fixture.away_name, fixture.kickoff_utc)
+    if event_id is None:
+        return None
+
+    row = (
+        db.query(OddsHistory)
+        .filter(
+            OddsHistory.event_id == event_id, OddsHistory.bookmaker == pick.book_name,
+            OddsHistory.market == "h2h", OddsHistory.outcome == outcome_name,
+            OddsHistory.observed_at <= fixture.kickoff_utc,
+        )
+        .order_by(OddsHistory.observed_at.desc())
+        .first()
+    )
+    return row.price if row else None
+
+
+def settle_pending_picks(db: Session) -> int:
+    """Settles every Pick whose Fixture has finished and that doesn't already have a Settlement.
+    Returns the count settled."""
+    settled_pick_ids = [row[0] for row in db.query(Settlement.pick_id).all()]
+    query = (
+        db.query(Pick, Fixture, Result)
+        .join(Fixture, Fixture.source_event_id == Pick.event_id)
+        .join(Result, Result.fixture_id == Fixture.id)
+    )
+    if settled_pick_ids:
+        query = query.filter(~Pick.id.in_(settled_pick_ids))
+    pending = query.all()
+
+    n = 0
+    for pick, fixture, result in pending:
+        hit = _market_hit(pick.market, result)
+        if hit is None:
+            logger.warning(
+                "unrecognized pick market -- cannot settle",
+                extra={"fields": {"pick_id": pick.id, "market": pick.market}},
+            )
+            continue
+
+        profit_units = (pick.book_price - 1.0) if hit else -1.0
+        closing_price = _closing_price(db, pick, fixture)
+        clv = None
+        if closing_price:
+            closing_implied = 1.0 / closing_price
+            book_implied = 1.0 / pick.book_price
+            clv = closing_implied - book_implied
+
+        db.add(Settlement(
+            pick_id=pick.id, hit=hit, closing_price=closing_price, clv=clv,
+            profit_units=profit_units, settled_at=datetime.now(timezone.utc),
+        ))
+        n += 1
+
+    db.commit()
+    logger.info("settlement tick complete", extra={"fields": {"settled": n, "pending": len(pending)}})
+    return n

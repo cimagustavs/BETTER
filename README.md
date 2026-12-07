@@ -1,0 +1,123 @@
+# BETTER
+
+A Discord sports-betting signal bot, being rebuilt into an analytics system: real data ingestion
+into Postgres, point-in-time features, backtested models, and a self-learning retrain loop,
+replacing the original hand-tuned-constants version.
+
+Full architecture, rationale, and phase-by-phase status live in [`PLAN.md`](PLAN.md) — that's
+the source of truth for what's built vs. planned; this file is just setup/run/test instructions.
+
+## Setup
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt   # includes requirements.txt + test deps
+
+cp .env.example .env
+# fill in DATABASE_URL (or use the Docker Compose Postgres below), ODDS_API_KEY,
+# FOOTBALL_DATA_API_KEY, API_FOOTBALL_KEY, and the Discord webhook/bot vars you're using.
+```
+
+### Database
+
+Either run Postgres via Docker Compose (`docker compose up -d postgres`, then point
+`DATABASE_URL` at `postgresql+psycopg://postgres:postgres@localhost:5432/better`), or point
+`DATABASE_URL` at any Postgres instance (Railway's add-on, Supabase, a VPS). Then apply the
+schema:
+
+```bash
+alembic upgrade head
+```
+
+## Running
+
+```bash
+# One ingestion source, once, for manual testing:
+python -c "from ingestion.odds_api import football_source; from db.session import get_session; football_source().run(get_session())"
+
+# The full scheduler (ingestion, settlement, drift, retraining, pick-generation --
+# see scheduler/jobs.py for what's wired and on what cadence):
+python -m scheduler.jobs
+
+# The new Phase 5 Discord bot (slash commands + #picks/#recap posting + invite tracking) --
+# a SEPARATE process from scheduler.jobs above, needs its own DISCORD_BOT_TOKEN/GUILD_ID.
+# Do not also run invite_tracker.py's gateway connection against the same bot token at the
+# same time as this -- see bot/client.py's module docstring for the double-counting hazard.
+python -m bot.client
+
+# The existing production Discord bot (entrypoint unchanged by this rebuild so far -- still
+# what Railway's Procfile runs; nothing above replaces it yet, see PLAN.md Phase 5 status):
+python signal_bot.py
+```
+
+## Testing
+
+```bash
+pytest tests/ -v
+```
+
+Tests run against a real local Postgres (`DATABASE_URL`, default `better_test`), each wrapped in
+a transaction that's rolled back afterward (`tests/conftest.py`) — they never touch your dev
+database and never leave rows behind. External HTTP is mocked with `responses`; one test per
+ingestion source is also meant to be run manually against the live API once (see each module's
+docstring) to confirm the real response shape still matches what's parsed.
+
+## Backtesting
+
+`backtest/walkforward.py` is the generalized walk-forward engine (log loss / Brier / calibration /
+ROI / CLV, run round-by-round so nothing is scored on its own future). `backtest/promotion.py`
+adds the champion/challenger comparison Phase 4's retrain job uses. Numbers are reported in
+`PLAN.md` phase-by-phase, honestly, including the Phase 3 deep model's negative result (gated off,
+did not beat the baseline) — that's the source of truth, not this file.
+
+## Deployment
+
+`Dockerfile` + `docker-compose.yml` run the app and Postgres together. Staying on Railway (paid)
+— see `PLAN.md`'s Open Questions, item 5.
+
+This repo's Railway project builds from the `Dockerfile` (not Nixpacks), so `Procfile` isn't read
+for multi-service deploys there -- it's kept for documentation/portability only. Railway runs
+multiple processes from one repo as separate **services**, each built from the same image with its
+own **Start Command** override in that service's Settings tab. Three services total:
+
+| Service | Start Command | Needs |
+|---|---|---|
+| `signal_bot` (existing) | `python signal_bot.py` (Dockerfile default -- no override needed) | its existing env vars, **minus** `GUILD_ID`/`INVITE_REWARD_ROLE_ID` once `bot` takes over invites (see below) |
+| `scheduler` (new) | `python -m scheduler.jobs` | `DATABASE_URL` (same Postgres as the others) + the ingestion API keys + its own Railway Volume at `/data` (for retrain's pickled model artifacts, `STATE_DIR/model_artifacts/` -- self-contained to this service, doesn't need to be shared) |
+| `bot` (new) | `python -m bot.client` | `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `GUILD_ID`, `PICKS_CHANNEL_ID`, `RECAP_CHANNEL_ID`, `RECAP_DAY_OF_WEEK`, `PICK_POST_INTERVAL_SECONDS`, and (since invites move here) `INVITE_REWARD_ROLE_ID`, `INVITE_THRESHOLD`, `INVITE_ANNOUNCE_CHANNEL_ID` |
+
+**Moving invite tracking from `signal_bot.py` to `bot`** (so the two gateway connections never run
+against the same bot token at once, which would double-count every invite -- see `bot/client.py`'s
+module docstring): remove `GUILD_ID` and `INVITE_REWARD_ROLE_ID` from the `signal_bot` service's
+variables (either one alone disables its `invite_tracker` gateway per `signal_bot.py::main()`;
+nothing else in that file reads them, so the betting loop and webhook posting are unaffected), then
+set `GUILD_ID`/`INVITE_REWARD_ROLE_ID`/`INVITE_THRESHOLD`/`INVITE_ANNOUNCE_CHANNEL_ID` on `bot`
+instead.
+
+**Don't lose existing invite counts.** `bot/invites.py` reads/writes the same `invites.json` path
+`invite_tracker.py` always used (`STATE_DIR/invites.json`, default `/data/invites.json`) for
+backward compatibility. That file lives on the Railway Volume currently attached to `signal_bot`.
+Attach that *same* volume to the new `bot` service too if your Railway plan supports attaching one
+volume to multiple services; if not, copy `invites.json`'s current contents onto `bot`'s own volume
+once before switching GUILD_ID over, or `bot` starts every inviter's count from zero.
+
+**Before flipping any of this on a live server**, also confirm **Server Members Intent** is enabled
+for the bot application in the [Discord Developer Portal](https://discord.com/developers/applications)
+-- `bot/client.py` requests it (`intents.members = True`) and Discord will refuse to connect
+without the matching portal toggle. `bot/client.py`'s first `tree.sync()` call registers slash
+commands globally, which can take up to an hour to show up in Discord the first time.
+
+## Current status
+
+Phases 1–5 are built and tested for football (ingestion; point-in-time features + baselines +
+honest backtest; a deep MLP that was built, backtested, and gated off for not beating the
+baseline; the self-learning loop -- settlement/CLV capture, model registry + rollback, scheduled
+retraining with a champion/challenger gate, and drift monitoring with auto-pause; and the
+Discord features -- `bot/client.py`'s merged bot process, `/picks /match /record /model /bankroll
+/betslip` + admin slash commands, and a weekly P/L recap chart). UFC is dropped from scope for now
+-- see `PLAN.md`'s Open Questions, item 3. **None of Phase 5 has run against a real Discord server
+yet**, and the live production bot (`signal_bot.py`, still what Railway's `Procfile` runs) has
+not been cut over to `bot/client.py` -- that's a deliberate, separate decision, not an oversight;
+see `PLAN.md`'s Phase 5 status for the full list of what's deliberately out of scope. `PLAN.md`'s
+roadmap is the source of truth for exact phase-by-phase status and numbers -- this file only
+covers setup/run/test.
