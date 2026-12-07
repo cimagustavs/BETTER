@@ -9,6 +9,12 @@ that's already finished has a captured opening price to compare against; CLV/rea
 only be computed prospectively, once picks start being posted and settled (Phase 4). Reporting a
 number here would mean fabricating it. `fair_odds_roi()` below is a calibration check against the
 model's own prices, not a real-money edge claim -- the difference matters and the report says so.
+
+Both baselines are still scored separately below -- that model-vs-model comparison is the point of
+Phase 2 -- but their 1X2 output is ALSO blended into one "combined" row per fixture (see
+`_combined_1x2_rows` / `models.combined.combine_1x2`) and scored the same way, so the report says
+honestly whether combining actually helps before that becomes the one number anything outside this
+backtest (Discord, the betslip) ever shows.
 """
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ from sqlalchemy.orm import Session
 from backtest import metrics
 from features.pointintime import load_finished_matches
 from models.baselines import football_logreg, football_poisson_elo
+from models.combined import combine_1x2
 
 MARKETS = {
     "1x2": lambda row: (
@@ -41,11 +48,35 @@ def _score_model(rows: list[dict], market: str) -> dict | None:
     }
 
 
+def _combined_1x2_rows(ensemble_rows: list[dict], logreg_rows: list[dict]) -> list[dict]:
+    """ONE match-winner row per fixture where both baselines produced a prediction -- equal-
+    weighted average of the ensemble's and the logistic regression's own (H, D, A), via
+    `models.combined.combine_1x2`. Matched by (date, home, away) rather than list position,
+    since each baseline can skip different fixtures (different min-training-rows gates)."""
+    by_key = {(r["date"], r["home"], r["away"]): r for r in logreg_rows}
+    combined = []
+    for erow in ensemble_rows:
+        key = (erow["date"], erow["home"], erow["away"])
+        lrow = by_key.get(key)
+        if lrow is None:
+            continue
+        e = erow["markets"]["1x2"]
+        l = lrow["markets"]["1x2"]
+        h, d, a = combine_1x2((e["H"], e["D"], e["A"]), (l["H"], l["D"], l["A"]))
+        combined.append({
+            "date": erow["date"], "home": erow["home"], "away": erow["away"],
+            "home_goals": erow["home_goals"], "away_goals": erow["away_goals"],
+            "markets": {"1x2": {"H": h, "D": d, "A": a}},
+        })
+    return combined
+
+
 def run(db: Session, competition_code: str, warmup: int = 40) -> dict:
     matches = load_finished_matches(db, competition_code)
 
     ensemble_rows, fitted_alpha = football_poisson_elo.walk_forward(matches, warmup=warmup)
     logreg_rows = football_logreg.walk_forward(matches, warmup=warmup)
+    combined_rows = _combined_1x2_rows(ensemble_rows, logreg_rows)
 
     report = {
         "competition_code": competition_code,
@@ -60,6 +91,10 @@ def run(db: Session, competition_code: str, warmup: int = 40) -> dict:
             "logistic_regression": {
                 "scored_matches": len(logreg_rows),
                 "markets": {m: _score_model(logreg_rows, m) for m in MARKETS},
+            },
+            "combined (this is the single match-winner % used outside this comparison)": {
+                "scored_matches": len(combined_rows),
+                "markets": {"1x2": _score_model(combined_rows, "1x2")},
             },
         },
     }
