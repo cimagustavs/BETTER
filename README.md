@@ -62,8 +62,8 @@ costs") if that's what a walk-forward run shows.
 
 ## Deployment
 
-`Dockerfile` + `docker-compose.yml` run the app and Postgres together. Hosting target is being
-moved off Railway — see `PLAN.md`'s Open Questions for the current plan and why.
+`Dockerfile` + `docker-compose.yml` run the app and Postgres together. Staying on Railway (paid)
+— see `PLAN.md`'s Open Questions, item 5.
 
 ## Current status
 
