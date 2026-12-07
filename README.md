@@ -114,7 +114,13 @@ honest backtest; a deep MLP that was built, backtested, and gated off for not be
 baseline; the self-learning loop -- settlement/CLV capture, model registry + rollback, scheduled
 retraining with a champion/challenger gate, and drift monitoring with auto-pause; and the
 Discord features -- `bot/client.py`'s merged bot process, `/picks /match /record /model /bankroll
-/betslip` + admin slash commands, and a weekly P/L recap chart). UFC is dropped from scope for now
+/betslip /buy_vip` + admin slash commands, and a weekly P/L recap chart). `/buy_vip` opens a
+private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
+payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`
+grants the role and closes the ticket once you've confirmed the transfer yourself (`/admin
+close_ticket` closes one without granting a role, e.g. an abandoned ticket). Needs `GOLD_VIP_ROLE_ID`
+and `SOL_WALLET_ADDRESS` set (see `.env.example`) or `/buy_vip` tells the customer it isn't set up
+yet rather than failing silently. UFC is dropped from scope for now
 -- see `PLAN.md`'s Open Questions, item 3. **None of Phase 5 has run against a real Discord server
 yet**, and the live production bot (`signal_bot.py`, still what Railway's `Procfile` runs) has
 not been cut over to `bot/client.py` -- that's a deliberate, separate decision, not an oversight;
