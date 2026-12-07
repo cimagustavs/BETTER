@@ -1,0 +1,128 @@
+from datetime import datetime, timedelta, timezone
+
+from db.models import Fixture, OddsHistory, Pick, Result, Settlement
+from scheduler.settlement import settle_pending_picks
+
+SPORT = "football"
+KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
+
+
+def _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1, kickoff=KICKOFF):
+    fixture = Fixture(
+        sport=SPORT, source="football_data", source_event_id=event_id,
+        competition_code="PL", competition_name="Premier League",
+        home_name=home, away_name=away, kickoff_utc=kickoff, status="FINISHED",
+    )
+    db.add(fixture)
+    db.flush()
+    db.add(Result(fixture_id=fixture.id, home_score=home_score, away_score=away_score))
+    db.flush()
+    return fixture
+
+
+def _pick(db, event_id="fd-1", market="home_win", book_price=2.0, book_name="pinnacle", model_prob=0.55):
+    pick = Pick(
+        sport=SPORT, event_id=event_id, market=market, model_prob=model_prob,
+        book_price=book_price, book_name=book_name, edge=0.05, kelly_stake=0.1, tier="free",
+    )
+    db.add(pick)
+    db.flush()
+    return pick
+
+
+def test_settles_a_winning_home_win_pick(db):
+    _fixture(db, home_score=2, away_score=1)
+    pick = _pick(db, market="home_win", book_price=2.0)
+
+    n = settle_pending_picks(db)
+
+    assert n == 1
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.hit is True
+    assert settlement.profit_units == 1.0  # (2.0 - 1) * 1 unit staked
+
+
+def test_settles_a_losing_away_win_pick(db):
+    _fixture(db, home_score=2, away_score=1)
+    pick = _pick(db, market="away_win", book_price=3.0)
+
+    settle_pending_picks(db)
+
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.hit is False
+    assert settlement.profit_units == -1.0
+
+
+def test_settles_btts_and_over_under_markets(db):
+    _fixture(db, home_score=2, away_score=1)
+    btts_pick = _pick(db, market="btts_yes", book_price=1.8)
+    over_pick = _pick(db, market="over_2.5", book_price=1.9)
+    under_pick = _pick(db, market="under_2.5", book_price=2.1)
+
+    settle_pending_picks(db)
+
+    assert db.query(Settlement).filter(Settlement.pick_id == btts_pick.id).one().hit is True
+    assert db.query(Settlement).filter(Settlement.pick_id == over_pick.id).one().hit is True
+    assert db.query(Settlement).filter(Settlement.pick_id == under_pick.id).one().hit is False
+
+
+def test_clv_is_computed_when_a_closing_price_was_captured(db):
+    _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1)
+    pick = _pick(db, event_id="fd-1", market="home_win", book_price=2.0, book_name="pinnacle")
+    db.add_all([
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Arsenal", price=1.8, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Draw", price=3.5, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Chelsea", price=4.0, observed_at=KICKOFF - timedelta(hours=1)),
+    ])
+    db.flush()
+
+    settle_pending_picks(db)
+
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.closing_price == 1.8
+    # pick taken at 2.0 (book_implied=0.5), closing at 1.8 (closing_implied=0.5556) -> the market
+    # shortened after the pick was taken -- positive CLV (closing_implied - book_implied).
+    assert settlement.clv > 0
+    assert settlement.clv == (1 / 1.8) - (1 / 2.0)
+
+
+def test_clv_is_none_when_no_closing_price_was_captured(db):
+    _fixture(db, home_score=2, away_score=1)
+    pick = _pick(db, market="home_win", book_price=2.0)
+
+    settle_pending_picks(db)
+
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.closing_price is None
+    assert settlement.clv is None
+
+
+def test_already_settled_picks_are_not_settled_again(db):
+    _fixture(db, home_score=2, away_score=1)
+    _pick(db, market="home_win", book_price=2.0)
+
+    first = settle_pending_picks(db)
+    second = settle_pending_picks(db)
+
+    assert first == 1
+    assert second == 0
+    assert db.query(Settlement).count() == 1
+
+
+def test_unrecognized_market_is_skipped_not_crashed(db):
+    _fixture(db, home_score=2, away_score=1)
+    _pick(db, market="total_corners_over_9.5", book_price=2.0)
+
+    n = settle_pending_picks(db)
+
+    assert n == 0
+    assert db.query(Settlement).count() == 0
+
+
+def test_pick_with_no_matching_fixture_is_simply_not_settled_yet(db):
+    _pick(db, event_id="unknown-fixture", market="home_win", book_price=2.0)
+    n = settle_pending_picks(db)
+    assert n == 0

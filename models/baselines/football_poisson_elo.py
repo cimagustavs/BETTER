@@ -213,3 +213,38 @@ def walk_forward(
             },
         })
     return rows, fitted_alpha
+
+
+def evaluate_recent(
+    matches: list[MatchRecord], alpha: float, window_matches: int, warmup: int = 40,
+    min_games: int = 6, pooled: bool = False,
+) -> list[dict]:
+    """Scores the most recent `window_matches` fixtures using a FIXED `alpha` -- no internal
+    grid-search/refit. This is how a champion's already-chosen calibration gets evaluated on
+    fresh data for the promotion gate (backtest/promotion.py): `walk_forward()` always refits its
+    own alpha from scratch, so calling it twice on the same match history is not a real
+    "champion vs challenger" comparison -- it's the same deterministic function called twice.
+    """
+    rows = []
+    for i in range(warmup, len(matches)):
+        stats = football_features.build_team_stats(matches[:i], pooled=pooled)
+        if stats is None:
+            continue
+        m = matches[i]
+        raw = _raw_consensus(stats, m.home, m.away, min_games)
+        if raw is None:
+            continue
+        home_win, draw, away_win = _shrink_to_base_rate(raw, alpha)
+        grid = raw["grid"]
+        p_under25 = sum(p for (hg, ag), p in grid.items() if hg + ag <= 2)
+        btts_yes = sum(p for (hg, ag), p in grid.items() if hg > 0 and ag > 0)
+        rows.append({
+            "date": m.date, "home": m.home, "away": m.away,
+            "home_goals": m.home_goals, "away_goals": m.away_goals,
+            "markets": {
+                "1x2": {"H": home_win, "D": draw, "A": away_win},
+                "btts": {"yes": btts_yes, "no": 1 - btts_yes},
+                "ou25": {"over": 1 - p_under25, "under": p_under25},
+            },
+        })
+    return rows[-window_matches:]

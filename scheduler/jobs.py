@@ -13,6 +13,15 @@ Cadence, per PLAN.md section 1:
 
 Team/fighter stats (daily, per PLAN.md) aren't wired here: computing them needs features/, which
 is Phase 2. Wiring an empty stats job now would just be dead code.
+
+Phase 4 adds two more ticks, same per-tick-own-session discipline as `odds_and_fixtures_tick`:
+- Settlement + drift, hourly: grades finished fixtures' Picks (scheduler/settlement.py) then
+  checks the champion's recent real-world performance for drift (monitoring/drift.py). Settlement
+  runs first each tick so drift always sees the freshest settlements.
+- Retrain, weekly: refits both football baselines and runs the champion/challenger gate
+  (scheduler/retrain.py). Weekly per PLAN.md's "Scheduled retrain (weekly + on demand)" -- "on
+  demand" is an admin command, not a scheduler job, and isn't wired here (no admin commands exist
+  yet; Phase 5's bot is what would call `scheduler.retrain.retrain_football` on demand).
 """
 from datetime import datetime, timedelta, timezone
 
@@ -24,6 +33,9 @@ from ingestion.api_football import api_football_source
 from ingestion.football_data import football_data_source
 from ingestion.odds_api import football_source, ufc_source
 from logging_setup import get_logger
+from monitoring.drift import check_drift
+from scheduler.retrain import retrain_football
+from scheduler.settlement import settle_pending_picks
 
 logger = get_logger(__name__)
 
@@ -55,11 +67,44 @@ def odds_and_fixtures_tick() -> None:
         db.close()
 
 
+def settlement_and_drift_tick() -> None:
+    db = get_session()
+    try:
+        settled = settle_pending_picks(db)
+        report = check_drift(db)
+        logger.info(
+            "settlement_and_drift tick complete",
+            extra={"fields": {"settled": settled, "drift_report": report}},
+        )
+    finally:
+        db.close()
+
+
+def weekly_retrain_tick() -> None:
+    db = get_session()
+    try:
+        runs = retrain_football(db)
+        logger.info(
+            "weekly retrain tick complete",
+            extra={"fields": {"runs": [{"model_id": r.model_id, "promoted": r.promoted, "result": r.result} for r in runs]}},
+        )
+    finally:
+        db.close()
+
+
 def build_scheduler() -> BlockingScheduler:
     scheduler = BlockingScheduler(timezone="UTC")
     scheduler.add_job(
         odds_and_fixtures_tick, "interval", minutes=15,
         id="odds_and_fixtures", next_run_time=datetime.now(timezone.utc),
+    )
+    scheduler.add_job(
+        settlement_and_drift_tick, "interval", hours=1,
+        id="settlement_and_drift", next_run_time=datetime.now(timezone.utc),
+    )
+    scheduler.add_job(
+        weekly_retrain_tick, "cron", day_of_week="mon", hour=3, minute=0,
+        id="weekly_retrain",
     )
     return scheduler
 
