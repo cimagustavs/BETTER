@@ -67,9 +67,8 @@ moved off Railway — see `PLAN.md`'s Open Questions for the current plan and wh
 
 ## Current status
 
-Ingestion (Phase 1) has the Postgres schema, Docker scaffolding, and three of four planned
-sources (odds, fixtures/results, lineups/injuries) built and tested; the fourth (UFC fight
-stats, via UFCStats.com) is paused on a question only you can answer — see `PLAN.md`'s Open
-Questions, item 3. Everything past ingestion (features, models, backtesting, the self-learning
-loop, and the rebuilt Discord bot commands) is still ahead — `PLAN.md`'s roadmap has the
-phase-by-phase breakdown.
+Phase 1 (ingestion) is done for football: Postgres schema, Docker scaffolding, and all three
+football sources (odds, fixtures/results, lineups/injuries) built and tested. UFC is dropped
+from scope for now — see `PLAN.md`'s Open Questions, item 3, for why. Everything past ingestion
+(features, baselines, deep models, backtesting, the self-learning loop, and the rebuilt Discord
+bot commands) is still ahead — `PLAN.md`'s roadmap has the phase-by-phase breakdown.
