@@ -1,0 +1,209 @@
+from datetime import datetime, timedelta, timezone
+
+from config import set_value
+from db.models import Fixture, OddsHistory, Pick, Result
+from features.pointintime import MatchRecord
+from models import registry
+from models.baselines import football_poisson_elo
+from features import football as football_features
+from scheduler.picks import generate_picks_for_upcoming
+
+SPORT = "football"
+COMP = "PL"
+TEAMS = ["Alpha", "Bravo", "Charlie", "Delta"]
+HISTORY_START = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+
+def _gen_history(n: int = 60) -> list[MatchRecord]:
+    matches = []
+    date = HISTORY_START
+    for i in range(n):
+        home, away = TEAMS[i % 4], TEAMS[(i + 1) % 4]
+        hg, ag = (i * 7) % 4, (i * 3 + 1) % 4
+        matches.append(MatchRecord(date=date, home=home, away=away, home_goals=hg, away_goals=ag))
+        date += timedelta(days=3)
+    return matches
+
+
+def _insert_history(db, matches: list[MatchRecord]) -> None:
+    for i, m in enumerate(matches):
+        fixture = Fixture(
+            sport=SPORT, source="football_data", source_event_id=f"hist-{i}",
+            competition_code=COMP, competition_name="Premier League",
+            home_name=m.home, away_name=m.away, kickoff_utc=m.date, status="FINISHED",
+        )
+        db.add(fixture)
+        db.flush()
+        db.add(Result(fixture_id=fixture.id, home_score=m.home_goals, away_score=m.away_goals))
+    db.flush()
+
+
+def _promote_poisson_champion(db, alpha: float = 0.3):
+    model = registry.register_model(
+        db, sport=SPORT, family="poisson_elo_form", version="v1", metrics={"calibration_alpha": alpha},
+    )
+    registry.promote(db, model)
+    return model
+
+
+def _upcoming_fixture(db, home="Alpha", away="Bravo", event_id="upcoming-1", hours_to_kickoff=1.0):
+    kickoff = datetime.now(timezone.utc) + timedelta(hours=hours_to_kickoff)
+    fixture = Fixture(
+        sport=SPORT, source="football_data", source_event_id=event_id,
+        competition_code=COMP, competition_name="Premier League",
+        home_name=home, away_name=away, kickoff_utc=kickoff, status="SCHEDULED",
+    )
+    db.add(fixture)
+    db.flush()
+    return fixture
+
+
+def _generous_odds(db, home: str, away: str, price: float = 100.0):
+    # a price this long makes every outcome's implied probability tiny, so whichever outcome the
+    # model likes best will clear any realistic min_edge -- deterministic regardless of the exact
+    # probabilities the ensemble produces for this particular team pairing.
+    now = datetime.now(timezone.utc)
+    for outcome in (home, "Draw", away):
+        db.add(OddsHistory(
+            sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle", market="h2h",
+            outcome=outcome, price=price, observed_at=now,
+        ))
+    db.flush()
+
+
+def test_generates_a_pick_when_a_real_edge_clears_the_threshold(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert len(created) == 1
+    pick = db.query(Pick).one()
+    assert pick.sport == SPORT
+    assert pick.event_id == "upcoming-1"
+    assert pick.market in ("home_win", "draw", "away_win")
+    assert pick.book_price == 100.0
+    assert pick.edge > 0
+    assert 0 < pick.kelly_stake <= 0.05  # default Kelly cap
+    assert pick.tier in ("free", "silver", "gold")
+
+
+def test_skips_when_there_is_no_poisson_champion(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert created == []
+    assert db.query(Pick).count() == 0
+
+
+def test_skips_fixtures_outside_the_lead_window(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db)
+    _upcoming_fixture(db, hours_to_kickoff=10.0)  # default lead window is 2h
+    _generous_odds(db, "Alpha", "Bravo")
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert created == []
+
+
+def test_skips_when_edge_is_below_the_admin_configured_minimum(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    set_value(db, "min_edge", "0.99", updated_by="test")
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert created == []
+    assert db.query(Pick).count() == 0
+
+
+def test_skips_a_fixture_that_already_has_any_pick(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    db.add(Pick(
+        sport=SPORT, event_id="upcoming-1", market="draw", model_prob=0.3,
+        book_price=3.0, book_name="pinnacle", edge=0.0, kelly_stake=0.0, tier="free",
+    ))
+    db.flush()
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert created == []
+    assert db.query(Pick).count() == 1  # still just the pre-existing one
+
+
+def test_respects_the_drift_monitors_pause_flag(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    set_value(db, "picks_paused", "True", updated_by="test")
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert created == []
+    assert db.query(Pick).count() == 0
+
+
+def test_tier_is_gold_when_model_prob_clears_the_configured_gold_threshold(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    # whatever the model's top probability actually is, 0.0 clears it -- forces "gold"
+    set_value(db, "gold_confidence_threshold", "0.0", updated_by="test")
+
+    generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert db.query(Pick).one().tier == "gold"
+
+
+def test_tier_is_free_when_model_prob_cannot_clear_either_threshold(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    # no real probability can reach above 1.0 -- forces "free" regardless of the actual model_prob
+    set_value(db, "gold_confidence_threshold", "1.01", updated_by="test")
+    set_value(db, "silver_confidence_threshold", "1.01", updated_by="test")
+
+    generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert db.query(Pick).one().tier == "free"
+
+
+def test_model_prob_and_market_match_the_poisson_elo_champions_own_best_outcome(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+
+    generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+    pick = db.query(Pick).one()
+
+    stats = football_features.build_team_stats(history)
+    expected = football_poisson_elo.match_probabilities(stats, "Alpha", "Bravo", calibration_alpha=0.3)
+    options = {"home_win": expected["home_win"], "draw": expected["draw"], "away_win": expected["away_win"]}
+    expected_market = max(options, key=options.get)
+
+    assert pick.market == expected_market
+    assert pick.model_prob == options[expected_market]

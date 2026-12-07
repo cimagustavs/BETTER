@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from db.models import Fixture, OddsHistory, Pick, Result, Settlement
-from ingestion.event_linking import find_event_id
+from ingestion.event_linking import find_event_id, h2h_outcome_name
 from logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -58,9 +58,7 @@ def _closing_price(db: Session, pick: Pick, fixture: Fixture) -> float | None:
     """The same bookmaker's own last-observed h2h price for this pick's specific outcome, at or
     before kickoff -- None if the market isn't h2h, the event never got linked, or no closing
     observation was captured (e.g. ingestion started after this fixture's odds stopped moving)."""
-    outcome_name = {
-        "home_win": fixture.home_name, "draw": "Draw", "away_win": fixture.away_name,
-    }.get(pick.market)
+    outcome_name = h2h_outcome_name(pick.market, fixture.home_name, fixture.away_name)
     if outcome_name is None:
         return None  # not a market odds_history tracks at all (see module docstring)
 

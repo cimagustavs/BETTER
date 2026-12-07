@@ -49,6 +49,14 @@ def _resolve(name: str, normalized_candidates: dict[str, str]) -> str | None:
     return None
 
 
+def h2h_outcome_name(market: str, home_name: str, away_name: str) -> str | None:
+    """The odds_history outcome label for a 1X2 pick market -- None for any other market, since
+    `ingestion/odds_api.py` only ever ingests the "h2h" market (see its own docstring). Shared by
+    scheduler/settlement.py (closing price) and models/ev.py (current best price) so the two never
+    drift apart on what "home_win" etc. means in odds_history's own vocabulary."""
+    return {"home_win": home_name, "draw": "Draw", "away_win": away_name}.get(market)
+
+
 def find_event_id(
     db: Session, sport: str, home_name: str, away_name: str, kickoff_utc: datetime,
     tolerance: timedelta = DEFAULT_TOLERANCE,

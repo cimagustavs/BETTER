@@ -35,10 +35,18 @@ alembic upgrade head
 # One ingestion source, once, for manual testing:
 python -c "from ingestion.odds_api import football_source; from db.session import get_session; football_source().run(get_session())"
 
-# The full scheduler (ticks ingestion on a cadence -- see scheduler/jobs.py for what's wired):
+# The full scheduler (ingestion, settlement, drift, retraining, pick-generation --
+# see scheduler/jobs.py for what's wired and on what cadence):
 python -m scheduler.jobs
 
-# The existing production Discord bot (entrypoint unchanged by this rebuild so far):
+# The new Phase 5 Discord bot (slash commands + #picks/#recap posting + invite tracking) --
+# a SEPARATE process from scheduler.jobs above, needs its own DISCORD_BOT_TOKEN/GUILD_ID.
+# Do not also run invite_tracker.py's gateway connection against the same bot token at the
+# same time as this -- see bot/client.py's module docstring for the double-counting hazard.
+python -m bot.client
+
+# The existing production Discord bot (entrypoint unchanged by this rebuild so far -- still
+# what Railway's Procfile runs; nothing above replaces it yet, see PLAN.md Phase 5 status):
 python signal_bot.py
 ```
 
@@ -69,10 +77,15 @@ did not beat the baseline) — that's the source of truth, not this file.
 
 ## Current status
 
-Phases 1–4 are done for football (ingestion; point-in-time features + baselines + honest
-backtest; a deep MLP that was built, backtested, and gated off for not beating the baseline; and
-the self-learning loop -- settlement/CLV capture, model registry + rollback, scheduled retraining
-with a champion/challenger gate, and drift monitoring with auto-pause). UFC is dropped from scope
-for now -- see `PLAN.md`'s Open Questions, item 3. Phase 5 (the rebuilt Discord bot commands) is
-still ahead. `PLAN.md`'s roadmap is the source of truth for exact phase-by-phase status and
-numbers -- this file only covers setup/run/test.
+Phases 1–5 are built and tested for football (ingestion; point-in-time features + baselines +
+honest backtest; a deep MLP that was built, backtested, and gated off for not beating the
+baseline; the self-learning loop -- settlement/CLV capture, model registry + rollback, scheduled
+retraining with a champion/challenger gate, and drift monitoring with auto-pause; and the
+Discord features -- `bot/client.py`'s merged bot process, `/picks /match /record /model /bankroll
+/betslip` + admin slash commands, and a weekly P/L recap chart). UFC is dropped from scope for now
+-- see `PLAN.md`'s Open Questions, item 3. **None of Phase 5 has run against a real Discord server
+yet**, and the live production bot (`signal_bot.py`, still what Railway's `Procfile` runs) has
+not been cut over to `bot/client.py` -- that's a deliberate, separate decision, not an oversight;
+see `PLAN.md`'s Phase 5 status for the full list of what's deliberately out of scope. `PLAN.md`'s
+roadmap is the source of truth for exact phase-by-phase status and numbers -- this file only
+covers setup/run/test.

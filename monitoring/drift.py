@@ -19,6 +19,7 @@ import os
 import requests
 from sqlalchemy.orm import Session
 
+from config import get_float, get_int, set_value
 from db.models import Config, DriftAlert, Pick, Settlement
 from logging_setup import get_logger
 
@@ -35,33 +36,13 @@ DEFAULT_CALIBRATION_PAUSE_GAP = 0.25   # above this, auto-pause
 PAUSE_CONFIG_KEY = "picks_paused"
 
 
-def _config_float(db: Session, key: str, default: float) -> float:
-    row = db.get(Config, key)
-    if row is None:
-        return default
-    try:
-        return float(row.value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _config_int(db: Session, key: str, default: int) -> int:
-    return int(_config_float(db, key, default))
-
-
 def is_paused(db: Session) -> bool:
     row = db.get(Config, PAUSE_CONFIG_KEY)
     return row is not None and row.value.lower() == "true"
 
 
 def _set_paused(db: Session, paused: bool, reason: str) -> None:
-    row = db.get(Config, PAUSE_CONFIG_KEY)
-    if row is None:
-        db.add(Config(key=PAUSE_CONFIG_KEY, value=str(paused), updated_by="drift_monitor"))
-    else:
-        row.value = str(paused)
-        row.updated_by = "drift_monitor"
-    db.flush()
+    set_value(db, PAUSE_CONFIG_KEY, str(paused), updated_by="drift_monitor")
     logger.info("picks_paused flag set", extra={"fields": {"paused": paused, "reason": reason}})
 
 
@@ -100,7 +81,7 @@ def _raise_alert(db: Session, metric: str, value: float, threshold: float, actio
 def check_drift(db: Session, sport: str = "football") -> dict:
     """One drift-monitor tick. Returns a report dict even when nothing is wrong -- the scheduler
     job logs it either way so "checked, all clear" is visible, not just silence."""
-    window = _config_int(db, "drift_window_picks", DEFAULT_DRIFT_WINDOW_PICKS)
+    window = get_int(db, "drift_window_picks", DEFAULT_DRIFT_WINDOW_PICKS)
     recent = _recent_settlements(db, sport, window)
 
     report: dict = {"sport": sport, "n_settlements": len(recent), "alerts": []}
@@ -121,10 +102,10 @@ def check_drift(db: Session, sport: str = "football") -> dict:
         "actual_hit_rate": actual_hit_rate, "calibration_gap": calibration_gap,
     })
 
-    clv_alert = _config_float(db, "clv_alert_threshold", DEFAULT_CLV_ALERT_THRESHOLD)
-    clv_pause = _config_float(db, "clv_pause_threshold", DEFAULT_CLV_PAUSE_THRESHOLD)
-    cal_alert = _config_float(db, "calibration_alert_gap", DEFAULT_CALIBRATION_ALERT_GAP)
-    cal_pause = _config_float(db, "calibration_pause_gap", DEFAULT_CALIBRATION_PAUSE_GAP)
+    clv_alert = get_float(db, "clv_alert_threshold", DEFAULT_CLV_ALERT_THRESHOLD)
+    clv_pause = get_float(db, "clv_pause_threshold", DEFAULT_CLV_PAUSE_THRESHOLD)
+    cal_alert = get_float(db, "calibration_alert_gap", DEFAULT_CALIBRATION_ALERT_GAP)
+    cal_pause = get_float(db, "calibration_pause_gap", DEFAULT_CALIBRATION_PAUSE_GAP)
 
     should_pause = False
     if mean_clv is not None and mean_clv <= clv_pause:

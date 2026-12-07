@@ -22,6 +22,12 @@ Phase 4 adds two more ticks, same per-tick-own-session discipline as `odds_and_f
   (scheduler/retrain.py). Weekly per PLAN.md's "Scheduled retrain (weekly + on demand)" -- "on
   demand" is an admin command, not a scheduler job, and isn't wired here (no admin commands exist
   yet; Phase 5's bot is what would call `scheduler.retrain.retrain_football` on demand).
+
+Phase 5 adds one more: pick generation, every 15 min -- the same cadence as odds/fixtures, since
+a fixture's eligibility (scheduler/picks.py's lead window) is time-sensitive in exactly the way
+settlement/drift/retrain are not. Runs after odds_and_fixtures in the same scheduler so a freshly
+ingested price is available the same cycle a fixture crosses into its lead window, not one cycle
+later.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -34,6 +40,7 @@ from ingestion.football_data import football_data_source
 from ingestion.odds_api import football_source, ufc_source
 from logging_setup import get_logger
 from monitoring.drift import check_drift
+from scheduler.picks import generate_picks_for_upcoming
 from scheduler.retrain import retrain_football
 from scheduler.settlement import settle_pending_picks
 
@@ -63,6 +70,18 @@ def odds_and_fixtures_tick() -> None:
             api_football_source().run(db)
         else:
             logger.info("skipping api_football tick -- nothing scheduled soon", extra={"fields": {}})
+    finally:
+        db.close()
+
+
+def picks_generation_tick() -> None:
+    db = get_session()
+    try:
+        created = generate_picks_for_upcoming(db)
+        logger.info(
+            "picks generation tick complete",
+            extra={"fields": {"created": len(created), "event_ids": [p.event_id for p in created]}},
+        )
     finally:
         db.close()
 
@@ -97,6 +116,10 @@ def build_scheduler() -> BlockingScheduler:
     scheduler.add_job(
         odds_and_fixtures_tick, "interval", minutes=15,
         id="odds_and_fixtures", next_run_time=datetime.now(timezone.utc),
+    )
+    scheduler.add_job(
+        picks_generation_tick, "interval", minutes=15,
+        id="picks_generation", next_run_time=datetime.now(timezone.utc),
     )
     scheduler.add_job(
         settlement_and_drift_tick, "interval", hours=1,

@@ -33,22 +33,28 @@ def _outcome(m: MatchRecord) -> str:
     return "A"
 
 
-def _features(stats: dict, prior: list[MatchRecord], m: MatchRecord, min_games: int) -> list[float] | None:
+def _features_for(
+    stats: dict, prior: list[MatchRecord], home: str, away: str, date, min_games: int,
+) -> list[float] | None:
     teams = stats["teams"]
-    if m.home not in teams or m.away not in teams:
+    if home not in teams or away not in teams:
         return None
-    if teams[m.home]["games"] < min_games or teams[m.away]["games"] < min_games:
+    if teams[home]["games"] < min_games or teams[away]["games"] < min_games:
         return None
 
     elo = stats.get("elo", {})
-    elo_diff = elo.get(m.home, football.ELO_START) - elo.get(m.away, football.ELO_START)
-    form_diff = teams[m.home]["form_ppg"] - teams[m.away]["form_ppg"]
+    elo_diff = elo.get(home, football.ELO_START) - elo.get(away, football.ELO_START)
+    form_diff = teams[home]["form_ppg"] - teams[away]["form_ppg"]
 
-    home_rest = rest_days_before(prior, m.home, m.date) or NEUTRAL_REST_DAYS
-    away_rest = rest_days_before(prior, m.away, m.date) or NEUTRAL_REST_DAYS
+    home_rest = rest_days_before(prior, home, date) or NEUTRAL_REST_DAYS
+    away_rest = rest_days_before(prior, away, date) or NEUTRAL_REST_DAYS
     rest_diff = home_rest - away_rest
 
     return [elo_diff, form_diff, rest_diff]
+
+
+def _features(stats: dict, prior: list[MatchRecord], m: MatchRecord, min_games: int) -> list[float] | None:
+    return _features_for(stats, prior, m.home, m.away, m.date, min_games)
 
 
 @dataclass(frozen=True)
@@ -152,6 +158,29 @@ def predict_recent(
             "markets": {"1x2": probs},
         })
     return rows[-window_matches:]
+
+
+def predict_match(
+    matches: list[MatchRecord], fitted: FittedLogreg, home: str, away: str,
+    as_of, min_games: int = 6,
+) -> dict[str, float] | None:
+    """1X2 probabilities for a fixture that hasn't been played yet -- `home`/`away` need not
+    appear anywhere in `matches`' own rows as a pairing, only as teams with enough prior games.
+    `matches` should already be point-in-time correct for `as_of` (i.e. everything in it kicked
+    off before `as_of` -- see `features.pointintime.load_finished_matches`), since this trusts it
+    as "everything known so far" when computing Elo/form/rest. Returns None if either team doesn't
+    have `min_games` games yet -- the same "not enough history" case `walk_forward` silently skips,
+    surfaced here instead of silently predicted, since there's no later row to skip to."""
+    stats = football.build_team_stats(matches)
+    if stats is None:
+        return None
+    feats = _features_for(stats, matches, home, away, as_of, min_games)
+    if feats is None:
+        return None
+    proba = fitted.sklearn_model.predict_proba([feats])[0]
+    probs = {"H": 0.0, "D": 0.0, "A": 0.0}
+    probs.update(dict(zip(fitted.sklearn_model.classes_, proba)))
+    return probs
 
 
 def save(fitted: FittedLogreg, path: str) -> None:

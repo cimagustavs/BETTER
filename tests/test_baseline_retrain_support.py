@@ -99,3 +99,34 @@ def test_save_and_load_round_trips_the_same_predictions(tmp_path):
 
 def test_load_returns_none_for_a_missing_file(tmp_path):
     assert football_logreg.load(str(tmp_path / "nope.pkl")) is None
+
+
+def test_predict_match_returns_none_without_enough_games():
+    matches = _gen_matches(5)  # too thin to clear min_games for any team
+    fitted = football_logreg.fit(_gen_matches(60))
+    as_of = matches[-1].date + timedelta(days=3)
+    assert football_logreg.predict_match(matches, fitted, "Alpha", "Bravo", as_of) is None
+
+
+def test_predict_match_returns_a_normalized_1x2_for_an_unplayed_fixture():
+    matches = _gen_matches(60)
+    fitted = football_logreg.fit(matches)
+    as_of = matches[-1].date + timedelta(days=3)
+
+    probs = football_logreg.predict_match(matches, fitted, "Alpha", "Bravo", as_of)
+
+    assert probs is not None
+    assert set(probs) == {"H", "D", "A"}
+    assert abs(sum(probs.values()) - 1.0) < 1e-6
+
+
+def test_predict_match_does_not_require_the_pairing_to_have_met_before():
+    # Alpha and Charlie may never have played each other directly in the generated fixture list --
+    # predict_match only needs each team's OWN history, not a prior head-to-head.
+    matches = _gen_matches(60)
+    fitted = football_logreg.fit(matches)
+    as_of = matches[-1].date + timedelta(days=3)
+
+    probs = football_logreg.predict_match(matches, fitted, "Alpha", "Charlie", as_of)
+
+    assert probs is not None
