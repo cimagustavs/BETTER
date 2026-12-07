@@ -16,6 +16,7 @@ from db.models import Fixture, Result
 from features import football
 from features.pointintime import MatchRecord, load_finished_matches
 from models.baselines import football_logreg
+from models.deep import football_mlp
 
 TEAMS = ["Alpha", "Bravo", "Charlie", "Delta"]
 
@@ -102,6 +103,32 @@ def test_logreg_walk_forward_prediction_unaffected_by_later_matches():
 
     # Rows aren't guaranteed dense (a match can be skipped -- too few training rows, etc.), so
     # match by kickoff date rather than list position. Every generated match has a distinct date.
+    prefix_cutoff = shared_prefix[-1].date
+    by_date_base = {row["date"]: row for row in rows_base if row["date"] <= prefix_cutoff}
+    by_date_altered = {row["date"]: row for row in rows_altered if row["date"] <= prefix_cutoff}
+
+    shared_dates = set(by_date_base) & set(by_date_altered)
+    assert shared_dates, "expected at least one scored match before the tails diverge"
+    for date in shared_dates:
+        assert by_date_base[date]["markets"] == by_date_altered[date]["markets"], (
+            f"the match on {date}'s prediction changed when only *later* matches were altered -- leakage"
+        )
+
+
+def test_deep_mlp_walk_forward_prediction_unaffected_by_later_matches():
+    # Much longer shared prefix than the logreg test needs: the MLP's MIN_TRAIN_ROWS gate is
+    # higher (30 vs 20) AND half of the scorable matches are reserved for fitting the calibration
+    # temperature, not reported -- so the shared prefix has to be long enough that some of its
+    # *reported* (post-split) predictions still fall before the tails diverge.
+    shared_prefix = _gen_matches(90)
+    base = shared_prefix + _gen_matches(15, start=shared_prefix[-1].date + timedelta(days=3), score_seed=1)
+    altered = shared_prefix + _gen_matches(15, start=shared_prefix[-1].date + timedelta(days=3), score_seed=7)
+    assert base[:90] == altered[:90]
+    assert base != altered
+
+    rows_base = football_mlp.walk_forward(base, warmup=20)[0]
+    rows_altered = football_mlp.walk_forward(altered, warmup=20)[0]
+
     prefix_cutoff = shared_prefix[-1].date
     by_date_base = {row["date"]: row for row in rows_base if row["date"] <= prefix_cutoff}
     by_date_altered = {row["date"]: row for row in rows_altered if row["date"] <= prefix_cutoff}

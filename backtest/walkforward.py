@@ -15,6 +15,13 @@ Phase 2 -- but their 1X2 output is ALSO blended into one "combined" row per fixt
 `_combined_1x2_rows` / `models.combined.combine_1x2`) and scored the same way, so the report says
 honestly whether combining actually helps before that becomes the one number anything outside this
 backtest (Discord, the betslip) ever shows.
+
+Phase 3 adds one deep model (`models.deep.football_mlp`) and a gate, per PLAN.md: "a deep model
+ships only if it beats its baseline out-of-sample on the same backtest; otherwise the baseline
+stays live and that result gets reported honestly." The gate (`_phase3_gate`) scores the Phase 2
+combined blend and the deep model on the EXACT SAME subset of fixtures -- not each model's own,
+possibly different, eligible sample -- so "beats" is a real apples-to-apples comparison, not two
+numbers that merely happen to look different.
 """
 from __future__ import annotations
 
@@ -24,6 +31,7 @@ from backtest import metrics
 from features.pointintime import load_finished_matches
 from models.baselines import football_logreg, football_poisson_elo
 from models.combined import combine_1x2
+from models.deep import football_mlp
 
 MARKETS = {
     "1x2": lambda row: (
@@ -71,18 +79,48 @@ def _combined_1x2_rows(ensemble_rows: list[dict], logreg_rows: list[dict]) -> li
     return combined
 
 
+def _intersect_by_key(*row_lists: list[dict]) -> list[list[dict]]:
+    """Restricts each row list to the fixtures (date, home, away) common to ALL of them, in the
+    same order -- so comparing two models happens on the exact same matches, not on each model's
+    own, possibly different, eligible sample."""
+    by_key = [{(r["date"], r["home"], r["away"]): r for r in rows} for rows in row_lists]
+    shared_keys = sorted(set.intersection(*(set(d) for d in by_key))) if by_key else []
+    return [[d[k] for k in shared_keys] for d in by_key]
+
+
+def _phase3_gate(combined_rows: list[dict], deep_rows: list[dict]) -> dict | None:
+    """The Phase 3 ship/no-ship decision for the deep model, per PLAN.md: it only replaces the
+    Phase 2 baseline if it beats it out-of-sample, on the SAME matches -- never on its own,
+    possibly easier or harder, sample."""
+    combined_only, deep_only = _intersect_by_key(combined_rows, deep_rows)
+    if not combined_only:
+        return None
+    actual_fn = MARKETS["1x2"]
+    combined_loss = metrics.log_loss(combined_only, "1x2", actual_fn)
+    deep_loss = metrics.log_loss(deep_only, "1x2", actual_fn)
+    beats = deep_loss is not None and combined_loss is not None and deep_loss < combined_loss
+    return {
+        "n": len(combined_only),
+        "combined_log_loss": combined_loss,
+        "deep_log_loss": deep_loss,
+        "deep_beats_combined": beats,
+    }
+
+
 def run(db: Session, competition_code: str, warmup: int = 40) -> dict:
     matches = load_finished_matches(db, competition_code)
 
     ensemble_rows, fitted_alpha = football_poisson_elo.walk_forward(matches, warmup=warmup)
     logreg_rows = football_logreg.walk_forward(matches, warmup=warmup)
     combined_rows = _combined_1x2_rows(ensemble_rows, logreg_rows)
+    deep_rows, fitted_temperature = football_mlp.walk_forward(matches, warmup=warmup)
 
     report = {
         "competition_code": competition_code,
         "total_finished_matches": len(matches),
         "warmup": warmup,
         "fitted_calibration_alpha": fitted_alpha,
+        "fitted_temperature": fitted_temperature,
         "models": {
             "poisson_elo_form": {
                 "scored_matches": len(ensemble_rows),
@@ -96,7 +134,12 @@ def run(db: Session, competition_code: str, warmup: int = 40) -> dict:
                 "scored_matches": len(combined_rows),
                 "markets": {"1x2": _score_model(combined_rows, "1x2")},
             },
+            "deep_mlp (Phase 3 challenger)": {
+                "scored_matches": len(deep_rows),
+                "markets": {"1x2": _score_model(deep_rows, "1x2")},
+            },
         },
+        "phase3_gate": _phase3_gate(combined_rows, deep_rows),
     }
     return report
 
@@ -106,7 +149,8 @@ def render(report: dict) -> str:
         f"Walk-forward backtest -- {report['competition_code']}",
         f"  {report['total_finished_matches']} finished matches ingested, "
         f"warmup={report['warmup']}, calibration alpha refit on an earlier split "
-        f"(held out from the scored matches below) = {report['fitted_calibration_alpha']:.2f}",
+        f"(held out from the scored matches below) = {report['fitted_calibration_alpha']:.2f}, "
+        f"deep-model temperature refit the same way = {report['fitted_temperature']:.2f}",
         "",
     ]
     for model_name, model_report in report["models"].items():
@@ -130,6 +174,23 @@ def render(report: dict) -> str:
                     f"{bucket['actual_rate']*100:>5.1f}%  (n={bucket['n']})"
                 )
         lines.append("")
+
+    gate = report.get("phase3_gate")
+    if gate is None:
+        lines.append(
+            "Phase 3 gate: no fixtures overlap between the combined baseline and the deep model's "
+            "eligible sample -- nothing to compare yet."
+        )
+    else:
+        verdict = "BEATS" if gate["deep_beats_combined"] else "does NOT beat"
+        ship = "shipping the deep model in its place" if gate["deep_beats_combined"] else \
+            "the Phase 2 combined baseline stays live"
+        lines.append(
+            f"Phase 3 gate (same {gate['n']} matches for both): combined baseline log_loss="
+            f"{gate['combined_log_loss']:.3f}  vs.  deep_mlp log_loss={gate['deep_log_loss']:.3f} "
+            f"-> the deep model {verdict} the baseline out-of-sample. Verdict: {ship}."
+        )
+    lines.append("")
     lines.append(
         "NOTE: real market ROI/CLV (model vs. actual bookmaker prices, not the model's own fair "
         "odds) is not computed here -- odds_history has no pre-kickoff price for matches that "

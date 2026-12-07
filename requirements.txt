@@ -14,3 +14,7 @@ APScheduler==3.11.3
 # Phase 2: features, baselines, backtest
 scikit-learn==1.7.2
 numpy==2.3.4
+
+# Phase 3: deep model. CPU is enough at this data volume -- pin the plain PyPI release
+# (CUDA build is what resolves there; no GPU is required or used).
+torch==2.15.0
