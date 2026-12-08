@@ -135,7 +135,16 @@ class RulesAgreeView(discord.ui.View):
         # click out with zero feedback: "The application didn't respond in time", no exception
         # raised on our side to even catch. Deferring immediately removes that deadline (up to 15
         # minutes to followup.send after), independent of how slow add_roles turns out to be.
-        await interaction.response.defer(ephemeral=True)
+        #
+        # thinking=True matters here and is easy to miss: for a component (button) interaction,
+        # discord.py's defer() silently drops `ephemeral` unless `thinking=True` is also passed --
+        # without it, the ack is a "deferred_message_update" (edit the original message in place),
+        # which this code never fulfills (it only ever calls followup.send, never
+        # edit_original_response). Discord's client then shows "This interaction failed" even
+        # though a followup message did go out, because the implied "I'll edit this message"
+        # contract was never kept. thinking=True switches the ack to "I'm sending a new ephemeral
+        # message", which followup.send actually fulfills.
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         role = (
             interaction.guild.get_role(self.community_role_id)
