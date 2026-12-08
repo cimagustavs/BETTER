@@ -83,6 +83,26 @@ def test_format_match_embed_reports_every_market_and_which_models_contributed():
     assert "55%" in goals_field  # over 2.5
     scores_field = embed["fields"][2]["value"]
     assert "1-1" in scores_field
+    assert len(embed["fields"]) == 3  # no corners field when corners_over_under is None
+
+
+def test_format_match_embed_shows_corners_field_only_when_model_has_real_corner_data():
+    prediction = LivePrediction(
+        home_team="Arsenal", away_team="Chelsea", home_win=0.5, draw=0.25, away_win=0.25,
+        models_combined=("poisson_elo_form",),
+        over_under={1.5: {"over": 0.8, "under": 0.2}, 2.5: {"over": 0.55, "under": 0.45},
+                    3.5: {"over": 0.3, "under": 0.7}},
+        btts_yes=0.52, top_scorelines=[((1, 1), 0.12), ((2, 1), 0.1), ((1, 0), 0.09)],
+        corners_over_under={8.5: {"over": 0.7, "under": 0.3}, 9.5: {"over": 0.55, "under": 0.45}},
+    )
+    embed = format_match_embed(
+        competition_name="Premier League", home_team="Arsenal", away_team="Chelsea",
+        kickoff_utc=KICKOFF, prediction=prediction,
+    )
+    corners_fields = [f for f in embed["fields"] if "Corners" in f["name"]]
+    assert len(corners_fields) == 1
+    assert "no real price" in corners_fields[0]["name"]
+    assert "70%" in corners_fields[0]["value"]  # over 8.5
 
 
 def test_combine_betslip_multiplies_independent_leg_probabilities():

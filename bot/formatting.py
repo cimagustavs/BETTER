@@ -110,16 +110,25 @@ def format_match_embed(
         f"_from: {', '.join(prediction.models_combined)}_"
     )
 
+    fields = [
+        {"name": "\U0001f4ca Match Result", "value": result_field, "inline": True},
+        {"name": "\U0001f945 Goals", "value": goals_field, "inline": True},
+        {"name": "\U0001f3af Likely Scores", "value": scores_field, "inline": True},
+    ]
+    # Corners (added 2026-12-08): display-only, and None whenever there isn't enough REAL corner
+    # history yet (see models/baselines/football_corners.py's own docstring for why that's most
+    # of the time right now) -- omitted entirely rather than shown as a placeholder/zero.
+    cou = prediction.corners_over_under
+    if cou:
+        corners_field = "\n".join(f"Over {line:g}  `{sides['over']*100:.0f}%`" for line, sides in sorted(cou.items()))
+        fields.append({"name": "\U0001f6a9 Corners (model only, no real price)", "value": corners_field, "inline": True})
+
     return {
         "title": f"⚽ {home_team}  vs  {away_team}",
         "description": f"\U0001f550 Kickoff: {_discord_timestamp(kickoff_utc)}",
         "color": 0x3498DB,
         "author": {"name": competition_name},
-        "fields": [
-            {"name": "\U0001f4ca Match Result", "value": result_field, "inline": True},
-            {"name": "\U0001f945 Goals", "value": goals_field, "inline": True},
-            {"name": "\U0001f3af Likely Scores", "value": scores_field, "inline": True},
-        ],
+        "fields": fields,
         "footer": {"text": DISCLAIMER},
     }
 

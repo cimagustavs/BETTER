@@ -1,5 +1,6 @@
 """API-Football ingestion -- adds lineups and injury flags that football-data.org's free tier
-doesn't expose (see PLAN.md open question #2).
+doesn't expose (see PLAN.md open question #2), plus (added 2026-12-08) each finished fixture's
+corner-kick count, feeding `models/baselines/football_corners.py`.
 
 This module does NOT create fixtures. football-data.org and API-Football use unrelated fixture
 ID spaces, so there's nothing to upsert against until a fixture already exists -- it matches
@@ -12,6 +13,17 @@ Lineups/injuries are a pre-match snapshot, not a history: each store() call repl
 "starting" an hour later is the normal case, and PLAN.md's feature list only calls for current
 lineup/injury flags, not their history.
 
+Corner kicks are fetched via `/fixtures/statistics`, ONLY for fixtures this call's own status
+field reports finished (`FIXTURE_FINISHED_STATUSES`) -- the endpoint has nothing useful to return
+before kickoff. `(unverified)`: the exact statistics response shape ("Corner Kicks" as the stat
+`type` string, one block per team) is per API-Football's publicly documented endpoint, not
+confirmed against a live response in this session; a response that doesn't match is simply
+skipped (0 rows), never a crash. Written onto the matching `Result` row (created by
+football_data.py's own result ingestion) -- if that row doesn't exist yet, this is retried next
+tick, same pattern as the fixture-matching miss below. This can only ever populate corner data
+going FORWARD from whenever this call started running, never retroactively -- see
+`db.models.Result`'s own docstring.
+
 Rate limits depend on your API-Football plan -- the free "Basic" plan is commonly documented as
 10 req/min / 100 req/day; verify against your own dashboard and adjust `min_interval_seconds`
 and the scheduler's call frequency (scheduler/jobs.py) accordingly. The daily cap is a scheduling
@@ -23,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from db.models import Fixture, Lineup
+from db.models import Fixture, Lineup, Result
 from ingestion.base import IngestionSource, RateLimitedSession, cached_get_json
 
 API_FOOTBALL_KEY = os.environ.get("API_FOOTBALL_KEY", "")
@@ -43,6 +55,7 @@ LEAGUE_IDS = {
 }
 
 MATCH_WINDOW = timedelta(hours=6)
+FIXTURE_FINISHED_STATUSES = {"FT", "AET", "PEN"}  # API-Football's own short status codes
 
 
 def _season_for(league_code: str, as_of: datetime) -> int:
@@ -81,7 +94,7 @@ class ApiFootballSource(IngestionSource):
             )
             af_fixtures = fixtures.get("response") if isinstance(fixtures, dict) else None
 
-            lineups_by_id, injuries_by_id = {}, {}
+            lineups_by_id, injuries_by_id, statistics_by_id = {}, {}, {}
             for af_fx in af_fixtures or []:
                 af_id = (af_fx.get("fixture") or {}).get("id")
                 if af_id is None:
@@ -89,7 +102,16 @@ class ApiFootballSource(IngestionSource):
                 lineups_by_id[af_id] = self._get("/fixtures/lineups", {"fixture": af_id}, ttl_seconds)
                 injuries_by_id[af_id] = self._get("/injuries", {"fixture": af_id}, ttl_seconds)
 
-            out[code] = {"fixtures": fixtures, "lineups": lineups_by_id, "injuries": injuries_by_id}
+                status = ((af_fx.get("fixture") or {}).get("status") or {}).get("short")
+                if status in FIXTURE_FINISHED_STATUSES:
+                    statistics_by_id[af_id] = self._get(
+                        "/fixtures/statistics", {"fixture": af_id}, ttl_seconds,
+                    )
+
+            out[code] = {
+                "fixtures": fixtures, "lineups": lineups_by_id, "injuries": injuries_by_id,
+                "statistics": statistics_by_id,
+            }
         return out
 
     def validate(self, raw: dict) -> bool:
@@ -140,6 +162,10 @@ class ApiFootballSource(IngestionSource):
         injuries_payload = payload.get("injuries", {}).get(af_id)
         if isinstance(injuries_payload, dict):
             rows += self._store_injuries(db, fixture_row.id, injuries_payload.get("response") or [])
+
+        statistics_payload = payload.get("statistics", {}).get(af_id)
+        if isinstance(statistics_payload, dict):
+            rows += self._store_corners(db, fixture_row.id, teams, statistics_payload.get("response") or [])
         return rows
 
     def _match_fixture(self, db: Session, code: str, home: str, away: str, kickoff: str) -> Fixture | None:
@@ -173,6 +199,36 @@ class ApiFootballSource(IngestionSource):
                     ))
                     rows += 1
         return rows
+
+    def _store_corners(self, db: Session, fixture_id: int, teams: dict, statistics: list) -> int:
+        """`statistics`: API-Football's `/fixtures/statistics` response -- one block per team,
+        each `{"team": {"id": ..., ...}, "statistics": [{"type": "Corner Kicks", "value": N}, ...]}`.
+        Matched to home/away by team id (not list order, which isn't documented as stable).
+        None if there's no `Result` row yet (football_data.py hasn't ingested this match's score
+        yet), no "Corner Kicks" entry, or its value is null (API-Football returns null for a stat
+        it didn't track for this match) -- any of these means 0 rows written, retried next tick,
+        never a crash."""
+        result = db.query(Result).filter_by(fixture_id=fixture_id).one_or_none()
+        if result is None:
+            return 0
+
+        home_id = (teams.get("home") or {}).get("id")
+        away_id = (teams.get("away") or {}).get("id")
+        corners_by_team_id: dict = {}
+        for block in statistics:
+            team_id = (block.get("team") or {}).get("id")
+            for stat in block.get("statistics") or []:
+                if stat.get("type") == "Corner Kicks":
+                    corners_by_team_id[team_id] = stat.get("value")
+
+        home_corners = corners_by_team_id.get(home_id)
+        away_corners = corners_by_team_id.get(away_id)
+        if home_corners is None or away_corners is None:
+            return 0
+
+        result.home_corners = home_corners
+        result.away_corners = away_corners
+        return 1
 
     def _store_injuries(self, db: Session, fixture_id: int, injuries: list) -> int:
         rows = 0

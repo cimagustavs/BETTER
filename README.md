@@ -126,6 +126,18 @@ for them exists yet). `(unverified)`: The Odds API's exact `totals`/`btts` marke
 plan-tier availability haven't been confirmed against a live response; an unrecognized/unentitled
 market key is silently skipped during ingestion rather than crashing.
 
+**Corners, model only, no real price (added 2026-12-08, per your request -- "Analyse corners
+aswel"):** no real bookmaker price for corners exists in this project's odds source (The Odds API
+doesn't list a corners market for soccer, `(unverified)`), so this is display-only in `/match`,
+never a Pick -- `scheduler/picks.py` is untouched. `ingestion/api_football.py` fetches each
+finished fixture's corner-kick counts (API-Football's `/fixtures/statistics`) onto the new
+nullable `Result.home_corners`/`away_corners` columns, going forward only (no backfill, same as
+`odds_history`'s CLV). `models/baselines/football_corners.py` is an independent-Poisson model
+(same approach as the existing `football_poisson_elo`, without the goals-specific Dixon-Coles
+correction) that returns `None` -- and is expected to, for a long while -- until enough matches
+with real corner data accumulate; no backtest exists yet since there's no historical corner data
+to walk forward over. 201 tests passing (up from 191), 0 regressions.
+
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
 payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`
