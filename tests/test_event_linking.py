@@ -89,6 +89,12 @@ def test_outcome_name_resolves_btts():
     assert outcome_name("btts_no", "Arsenal", "Chelsea") == "No"
 
 
+def test_outcome_name_resolves_handicap():
+    assert outcome_name("home_handicap_-1.5", "Arsenal", "Chelsea") == "Arsenal -1.5"
+    assert outcome_name("away_handicap_1.5", "Arsenal", "Chelsea") == "Chelsea +1.5"
+    assert outcome_name("home_handicap_0.5", "Arsenal", "Chelsea") == "Arsenal +0.5"
+
+
 def test_outcome_name_is_none_for_a_market_it_does_not_recognize():
     assert outcome_name("asian_handicap_home", "Arsenal", "Chelsea") is None
 
@@ -101,4 +107,6 @@ def test_odds_market_key_groups_each_pick_market():
     assert odds_market_key("btts_no") == "btts"
     assert odds_market_key("over_2.5") == "totals"
     assert odds_market_key("under_1.5") == "totals"
+    assert odds_market_key("home_handicap_-1.5") == "spreads"
+    assert odds_market_key("away_handicap_1.5") == "spreads"
     assert odds_market_key("asian_handicap_home") is None

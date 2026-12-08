@@ -91,6 +91,16 @@ def _generous_totals_odds(db, line: float = 2.5, price: float = 100.0):
     db.flush()
 
 
+def _generous_handicap_odds(db, home: str, away: str, line: float = 0.5, price: float = 100.0):
+    now = datetime.now(timezone.utc)
+    for outcome in (f"{home} {-line:+g}", f"{away} {line:+g}"):
+        db.add(OddsHistory(
+            sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle", market="spreads",
+            outcome=outcome, price=price, observed_at=now,
+        ))
+    db.flush()
+
+
 def test_generates_a_pick_when_a_real_edge_clears_the_threshold(db):
     history = _gen_history()
     _insert_history(db, history)
@@ -213,6 +223,51 @@ def test_generates_independent_picks_for_h2h_totals_and_btts_when_all_clear_edge
     assert sum(m in ("home_win", "draw", "away_win") for m in markets) == 1
     assert sum(m in ("btts_yes", "btts_no") for m in markets) == 1
     assert sum(m.startswith("over_") or m.startswith("under_") for m in markets) == 3
+
+
+def test_generates_independent_picks_including_handicap_when_all_clear_edge(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    _generous_btts_odds(db)
+    for line in (1.5, 2.5, 3.5):
+        _generous_totals_odds(db, line=line)
+    for line in (0.5, 1.5, 2.5):
+        _generous_handicap_odds(db, "Alpha", "Bravo", line=line)
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    # the 5 from h2h/btts/totals (see the h2h+totals+btts test above) plus one per handicap line
+    assert len(created) == 8
+    markets = [pick.market for pick in created]
+    assert len(set(markets)) == 8
+    assert sum(m.startswith("home_handicap_") or m.startswith("away_handicap_") for m in markets) == 3
+
+
+def test_handicap_pick_market_and_prob_match_the_poisson_elo_champions_own_numbers(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")  # h2h odds too, so the h2h market doesn't also compete
+    _generous_handicap_odds(db, "Alpha", "Bravo", line=0.5)
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+    handicap_picks = [p for p in created if "handicap" in p.market]
+    assert len(handicap_picks) == 1
+    pick = handicap_picks[0]
+
+    stats = football_features.build_team_stats(history)
+    expected = football_poisson_elo.match_probabilities(stats, "Alpha", "Bravo", calibration_alpha=0.3)
+    sides = expected["handicap"][0.5]
+    if sides["home"] >= sides["away"]:
+        assert pick.market == "home_handicap_-0.5"
+        assert pick.model_prob == sides["home"]
+    else:
+        assert pick.market == "away_handicap_0.5"
+        assert pick.model_prob == sides["away"]
 
 
 def test_respects_the_drift_monitors_pause_flag(db):

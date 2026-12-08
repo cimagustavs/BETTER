@@ -12,12 +12,14 @@ be the Fixture's own `source_event_id` (the id space `Fixture`/`Result`/`feature
 throughout), not The Odds API's event id -- `ingestion/event_linking.py` bridges the two only when
 resolving a closing price.
 
-`ingestion/odds_api.py` ingests h2h, totals, and btts (added 2026-12-08, per your "every single
-bet analysed" request) -- CLV is computed for picks on any of those three groups. A pick on a
-market odds_history has no concept of at all (asian handicap/spreads, say -- see
-`ingestion/event_linking.odds_market_key`) still gets hit/miss + profit_units settled (the pick's
-own `book_price` is enough for that), just with `closing_price`/`clv` left None, exactly as
-`Settlement.clv`'s own docstring says: "None if no closing line captured."
+`ingestion/odds_api.py` ingests h2h, totals, btts, and spreads/Asian handicap (totals/btts added
+2026-12-08 per your "every single bet analysed" request; spreads added the same day per your "go
+further with all the bets it analyses" request) -- CLV is computed for picks on any of those four
+groups. A pick on a market odds_history still has no concept of at all (whole-number/quarter
+handicap lines, say -- see `ingestion/event_linking.odds_market_key`) still gets hit/miss +
+profit_units settled (the pick's own `book_price` is enough for that), just with
+`closing_price`/`clv` left None, exactly as `Settlement.clv`'s own docstring says: "None if no
+closing line captured."
 """
 from __future__ import annotations
 
@@ -52,6 +54,17 @@ def _market_hit(market: str, result: Result) -> bool | None:
             return None
         total = result.home_score + result.away_score
         return total > threshold if market.startswith("over_") else total < threshold
+    if market.startswith("home_handicap_") or market.startswith("away_handicap_"):
+        # Half-goal lines only (see football_poisson_elo.HANDICAP_LINES) -- the adjusted margin
+        # below is never exactly 0 for a half-goal line, so there's no push case to handle here.
+        is_home = market.startswith("home_handicap_")
+        prefix_len = len("home_handicap_") if is_home else len("away_handicap_")
+        try:
+            line = float(market[prefix_len:])
+        except ValueError:
+            return None
+        margin = (result.home_score - result.away_score) if is_home else (result.away_score - result.home_score)
+        return (margin + line) > 0
     return None
 
 

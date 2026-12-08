@@ -25,6 +25,14 @@ from features.pointintime import MatchRecord
 MAX_GOALS = 8
 DC_RHO = -0.10  # Dixon-Coles low-score correction: lifts 0-0/1-1, trims 1-0/0-1 vs. plain Poisson
 DEFAULT_CALIBRATION_ALPHA = 0.3
+# Asian handicap lines this model reports a probability for (added 2026-12-08, per your "go
+# further with all the bets it analyses" request). Half-goal lines only, deliberately: they can
+# never push (hg - ag is always an integer, never exactly equal to a half-line), so "home covers"
+# and "away covers" are complementary and sum to 1 -- no split-stake/push logic needed, the same
+# simplicity over/under's half-goal lines already rely on. Whole-number lines (pick'em, -1, -2...)
+# and quarter lines (-0.25, -0.75...) are deliberately NOT covered: both can push or split a stake
+# across two lines, which is real additional settlement complexity this pass doesn't take on.
+HANDICAP_LINES = (0.5, 1.5, 2.5)
 
 
 def poisson_pmf(k: int, lam: float) -> float:
@@ -106,14 +114,28 @@ def _shrink_to_base_rate(raw: dict, alpha: float) -> tuple[float, float, float]:
     return home_win / total, draw / total, away_win / total
 
 
+def _handicap_probs(grid: dict, lines: tuple[float, ...] = HANDICAP_LINES) -> dict[float, dict[str, float]]:
+    """{line: {"home": p, "away": p}} for each half-goal line in `lines` -- "home" is the
+    probability the HOME team covers a handicap of -line (wins by more than `line`), "away" the
+    probability the AWAY team covers +line (loses by less than `line`, draws, or wins outright).
+    Always complementary (sum to 1): see HANDICAP_LINES' own comment for why half-goal lines never
+    push."""
+    probs = {}
+    for line in lines:
+        home = sum(p for (hg, ag), p in grid.items() if (hg - ag) > line)
+        probs[line] = {"home": home, "away": 1 - home}
+    return probs
+
+
 def match_probabilities(
     stats: dict, home_team: str, away_team: str,
     min_games: int = 6, calibration_alpha: float = DEFAULT_CALIBRATION_ALPHA,
 ) -> dict | None:
     """Multi-market probabilities for one match: 1X2, over/under (1.5/2.5/3.5), both-teams-to-
-    score, and the most likely scorelines. Every market comes from the same underlying model --
-    this is what PLAN.md's "real predictions in %, for different bets" requirement means in
-    code: nothing here collapses the output down to a single headline pick."""
+    score, Asian handicap (0.5/1.5/2.5, half-goal lines only -- see HANDICAP_LINES), and the most
+    likely scorelines. Every market comes from the same underlying model -- this is what
+    PLAN.md's "real predictions in %, for different bets" requirement means in code: nothing here
+    collapses the output down to a single headline pick."""
     raw = _raw_consensus(stats, home_team, away_team, min_games)
     if raw is None:
         return None
@@ -128,6 +150,7 @@ def match_probabilities(
         p_under = sum(p for (hg, ag), p in grid.items() if hg + ag <= thresh)
         over_under[line] = {"over": 1 - p_under, "under": p_under}
     btts_yes = sum(p for (hg, ag), p in grid.items() if hg > 0 and ag > 0)
+    handicap = _handicap_probs(grid)
 
     return {
         "home_win": home_win,
@@ -138,6 +161,7 @@ def match_probabilities(
         "top_scorelines": top_scorelines,
         "over_under": over_under,
         "btts_yes": btts_yes,
+        "handicap": handicap,
         "models": raw["models"],
     }
 

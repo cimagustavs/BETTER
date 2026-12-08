@@ -121,10 +121,10 @@ Discord features -- `bot/client.py`'s merged bot process, `/picks /match /record
 `scheduler/picks.py` checks ALL of them for an edge -- h2h, every over/under line
 `models/live.py` reports a real probability for, and BTTS -- posting one independent Pick per
 market that clears `min_edge` on its own, not just the single best 1X2 outcome. A fixture can now
-get more than one Pick per tick. Asian handicap/spreads are still not covered (no model output
-for them exists yet). `(unverified)`: The Odds API's exact `totals`/`btts` market key names and
-plan-tier availability haven't been confirmed against a live response; an unrecognized/unentitled
-market key is silently skipped during ingestion rather than crashing.
+get more than one Pick per tick. *(Asian handicap/spreads followed the same day -- see "Asian
+handicap/spreads" below.)* `(unverified)`: The Odds API's exact `totals`/`btts` market key names
+and plan-tier availability haven't been confirmed against a live response; an unrecognized/
+unentitled market key is silently skipped during ingestion rather than crashing.
 
 **Corners, model only, no real price (added 2026-12-08, per your request -- "Analyse corners
 aswel"):** no real bookmaker price for corners exists in this project's odds source (The Odds API
@@ -188,6 +188,27 @@ needs deleting by hand. 217 tests passing (down from 219 -- the button-callback 
 fake-interaction harness are gone, replaced by direct `is_agree_reaction()` tests plus a
 migration-repost test), 0 regressions. *(Not yet tested live -- test the reaction once this
 redeploys.)*
+
+**Asian handicap/spreads (added 2026-12-08, per your "go further with all the bets it analyses"
+request):** `scheduler/picks.py` now checks a real price for handicap too, alongside h2h/totals/
+btts -- `models/baselines/football_poisson_elo.py`'s `match_probabilities()` derives "home covers
+-0.5/-1.5/-2.5" and "away covers +0.5/+1.5/+2.5" directly from the same scoreline grid over/under
+already used, so no new model was needed, just a new slice of the existing one's output.
+`ingestion/odds_api.py` now requests The Odds API's `spreads` market alongside `h2h,totals,btts`,
+storing each outcome as the team's own name plus its signed line (e.g. "Arsenal -1.5") so the
+home/away side of the same magnitude never collides in `odds_history`; `ingestion/event_linking.py`
+resolves a `home_handicap_<line>`/`away_handicap_<line>` Pick market to that row the same way it
+already does for totals/btts. **Deliberately half-goal lines only** (0.5/1.5/2.5): a half-goal
+line can never push (the goal margin is always an integer, never exactly equal to a half-line), so
+"home covers" and "away covers" stay simple complements that sum to 1 -- whole-number lines
+(pick'em, -1, -2...) and quarter lines (-0.25, -0.75...) both involve a push or a split stake
+across two lines, real settlement complexity this pass doesn't take on; those are left as a later
+build, same deferral this whole feature itself got earlier today. `scheduler/settlement.py` grades a
+handicap pick from the adjusted goal margin directly (no push case to handle, per the half-goal
+restriction above); `/match`'s embed gained a "⚖️ Handicap" field showing the home side's covering
+probability at each line. `(unverified)`: "spreads" is The Odds API's own documented market key
+for a point-spread/handicap market, not confirmed against a live response in this session -- same
+caveat as `totals`/`btts` above. 224 tests passing (up from 217), 0 regressions.
 
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;

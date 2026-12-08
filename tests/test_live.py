@@ -103,6 +103,9 @@ def test_poisson_only_prediction_when_no_logreg_champion_exists(db):
     assert pred.btts_yes is not None
     assert len(pred.top_scorelines) == 3
     assert set(pred.over_under) == {1.5, 2.5, 3.5}
+    assert set(pred.handicap) == {0.5, 1.5, 2.5}
+    for sides in pred.handicap.values():
+        assert abs(sides["home"] + sides["away"] - 1.0) < 1e-9
     assert pred.corners_over_under is None  # no real corner data ingested for any of these matches
 
 
@@ -154,6 +157,19 @@ def test_combined_result_matches_combine_1x2_of_both_models_own_numbers(db, tmp_
         (logreg_probs["H"], logreg_probs["D"], logreg_probs["A"]),
     )
     assert (pred.home_win, pred.draw, pred.away_win) == expected
+
+
+def test_handicap_matches_the_poisson_elo_champions_own_numbers(db):
+    matches = _gen_matches(60)
+    _insert(db, matches)
+    _promote_poisson_champion(db, alpha=0.3)
+
+    pred = predict_live_match(db, COMP, "Alpha", "Bravo", as_of=AS_OF)
+
+    from features import football as football_features
+    stats = football_features.build_team_stats(matches)
+    poisson_pred = football_poisson_elo.match_probabilities(stats, "Alpha", "Bravo", calibration_alpha=0.3)
+    assert pred.handicap == poisson_pred["handicap"]
 
 
 def test_corners_over_under_is_populated_once_real_corner_data_exists(db):

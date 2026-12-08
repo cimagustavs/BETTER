@@ -94,9 +94,16 @@ SAMPLE_EVENT_MULTI_MARKET = [
                         ],
                     },
                     {
+                        "key": "spreads",
+                        "outcomes": [
+                            {"name": "Arsenal", "price": 1.95, "point": -0.5},
+                            {"name": "Chelsea", "price": 1.87, "point": 0.5},
+                        ],
+                    },
+                    {
                         # a market not on this plan/account -- must be skipped, never crash
-                        "key": "alternate_spreads",
-                        "outcomes": [{"name": "Arsenal", "price": 1.9, "point": -1.0}],
+                        "key": "alternate_totals",
+                        "outcomes": [{"name": "Over", "price": 1.9, "point": -1.0}],
                     },
                 ],
             }
@@ -106,7 +113,7 @@ SAMPLE_EVENT_MULTI_MARKET = [
 
 
 @responses.activate
-def test_store_ingests_totals_and_btts_alongside_h2h(db, tmp_path, monkeypatch):
+def test_store_ingests_totals_btts_and_spreads_alongside_h2h(db, tmp_path, monkeypatch):
     monkeypatch.setenv("INGESTION_CACHE_DIR", str(tmp_path))
     import ingestion.base as base_mod
     monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
@@ -123,11 +130,11 @@ def test_store_ingests_totals_and_btts_alongside_h2h(db, tmp_path, monkeypatch):
     n = source.store(db, raw)
     db.commit()
 
-    # 3 h2h + 2 totals + 2 btts = 7; the unknown "alternate_spreads" market is skipped entirely
-    assert n == 7
+    # 3 h2h + 2 totals + 2 btts + 2 spreads = 9; the unknown "alternate_totals" market is skipped
+    assert n == 9
 
     history = db.query(OddsHistory).filter_by(event_id="evt456").all()
-    assert len(history) == 7
+    assert len(history) == 9
     by_market = {}
     for row in history:
         by_market.setdefault(row.market, set()).add(row.outcome)
@@ -135,7 +142,8 @@ def test_store_ingests_totals_and_btts_alongside_h2h(db, tmp_path, monkeypatch):
     assert by_market["h2h"] == {"Arsenal", "Draw", "Chelsea"}
     assert by_market["totals"] == {"Over 2.5", "Under 2.5"}
     assert by_market["btts"] == {"Yes", "No"}
-    assert "alternate_spreads" not in by_market
+    assert by_market["spreads"] == {"Arsenal -0.5", "Chelsea +0.5"}
+    assert "alternate_totals" not in by_market
 
 
 @responses.activate

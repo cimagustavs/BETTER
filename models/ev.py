@@ -1,7 +1,8 @@
 """Phase 5's "EV check" box: model probability vs. the market's own implied probability, read
 from `odds_history` -- the only place real bookmaker prices live. `ingestion/odds_api.py` ingests
-h2h, totals, and btts (added 2026-12-08, per your "every single bet analysed" request) -- a pick
-on any OTHER market (asian handicap/spreads, say) still has no real price to compare against and
+h2h, totals, btts, and spreads/Asian handicap (totals/btts added 2026-12-08 per your "every single
+bet analysed" request; spreads added the same day per your "go further with all the bets it
+analyses" request) -- a pick on any OTHER market still has no real price to compare against and
 can't be posted from this check alone; see `ingestion/event_linking.odds_market_key`'s own
 docstring for exactly which markets that covers.
 
