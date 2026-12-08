@@ -114,7 +114,19 @@ honest backtest; a deep MLP that was built, backtested, and gated off for not be
 baseline; the self-learning loop -- settlement/CLV capture, model registry + rollback, scheduled
 retraining with a champion/challenger gate, and drift monitoring with auto-pause; and the
 Discord features -- `bot/client.py`'s merged bot process, `/picks /match /record /model /bankroll
-/betslip /buy_vip` + admin slash commands, and a weekly P/L recap chart). `/buy_vip` opens a
+/betslip /buy_vip` + admin slash commands, and a weekly P/L recap chart).
+
+**Every single bet analysed, not just the winner (added 2026-12-08, per your request):**
+`ingestion/odds_api.py` now ingests `totals`/`btts` real bookmaker prices alongside `h2h`, and
+`scheduler/picks.py` checks ALL of them for an edge -- h2h, every over/under line
+`models/live.py` reports a real probability for, and BTTS -- posting one independent Pick per
+market that clears `min_edge` on its own, not just the single best 1X2 outcome. A fixture can now
+get more than one Pick per tick. Asian handicap/spreads are still not covered (no model output
+for them exists yet). `(unverified)`: The Odds API's exact `totals`/`btts` market key names and
+plan-tier availability haven't been confirmed against a live response; an unrecognized/unentitled
+market key is silently skipped during ingestion rather than crashing.
+
+`/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
 payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`
 grants the role and closes the ticket once you've confirmed the transfer yourself (`/admin

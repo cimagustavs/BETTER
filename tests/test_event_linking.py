@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from db.models import OddsHistory
-from ingestion.event_linking import find_event_id
+from ingestion.event_linking import find_event_id, odds_market_key, outcome_name
 
 SPORT = "football"
 KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
@@ -71,3 +71,34 @@ def test_picks_the_event_observed_closest_to_kickoff_when_teams_met_twice(db):
     db.flush()
 
     assert find_event_id(db, SPORT, "Arsenal", "Chelsea", KICKOFF) == "evt2"
+
+
+def test_outcome_name_resolves_h2h():
+    assert outcome_name("home_win", "Arsenal", "Chelsea") == "Arsenal"
+    assert outcome_name("draw", "Arsenal", "Chelsea") == "Draw"
+    assert outcome_name("away_win", "Arsenal", "Chelsea") == "Chelsea"
+
+
+def test_outcome_name_resolves_totals():
+    assert outcome_name("over_2.5", "Arsenal", "Chelsea") == "Over 2.5"
+    assert outcome_name("under_1.5", "Arsenal", "Chelsea") == "Under 1.5"
+
+
+def test_outcome_name_resolves_btts():
+    assert outcome_name("btts_yes", "Arsenal", "Chelsea") == "Yes"
+    assert outcome_name("btts_no", "Arsenal", "Chelsea") == "No"
+
+
+def test_outcome_name_is_none_for_a_market_it_does_not_recognize():
+    assert outcome_name("asian_handicap_home", "Arsenal", "Chelsea") is None
+
+
+def test_odds_market_key_groups_each_pick_market():
+    assert odds_market_key("home_win") == "h2h"
+    assert odds_market_key("draw") == "h2h"
+    assert odds_market_key("away_win") == "h2h"
+    assert odds_market_key("btts_yes") == "btts"
+    assert odds_market_key("btts_no") == "btts"
+    assert odds_market_key("over_2.5") == "totals"
+    assert odds_market_key("under_1.5") == "totals"
+    assert odds_market_key("asian_handicap_home") is None

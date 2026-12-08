@@ -21,9 +21,11 @@ def test_implied_prob_is_the_inverse_of_decimal_odds():
     assert implied_prob(4.0) == 0.25
 
 
-def test_best_price_is_none_for_a_non_h2h_pick_market():
+def test_best_price_is_none_for_a_market_odds_history_has_no_concept_of():
+    # asian handicap/spreads aren't ingested at all (deliberately out of scope for now) -- this
+    # must short-circuit before ever touching db, which is why db=None is safe to pass here.
     assert best_price(db=None, sport=SPORT, home_name="Arsenal", away_name="Chelsea",
-                       kickoff_utc=KICKOFF, market="over_2.5") is None
+                       kickoff_utc=KICKOFF, market="asian_handicap_home") is None
 
 
 def test_best_price_is_none_when_the_fixture_has_no_linked_odds_event(db):
@@ -67,6 +69,33 @@ def test_best_price_uses_each_bookmakers_most_recent_observation(db):
     assert price.price == 1.8
 
 
+def test_best_price_resolves_a_totals_line(db):
+    _odds(db, outcome="Over 2.5", price=1.9, market="totals")
+    _odds(db, outcome="Under 2.5", price=1.95, market="totals")
+    # h2h rows are still needed too -- find_event_id only ever links on the h2h market
+    _odds(db, outcome="Arsenal", price=2.0)
+    _odds(db, outcome="Draw", price=3.5)
+    _odds(db, outcome="Chelsea", price=4.0)
+
+    price = best_price(db, SPORT, "Arsenal", "Chelsea", KICKOFF, "over_2.5")
+
+    assert price is not None
+    assert price.price == 1.9
+    assert price.bookmaker == "pinnacle"
+
+
+def test_best_price_resolves_btts(db):
+    _odds(db, outcome="Yes", price=1.8, market="btts")
+    _odds(db, outcome="Arsenal", price=2.0)
+    _odds(db, outcome="Draw", price=3.5)
+    _odds(db, outcome="Chelsea", price=4.0)
+
+    price = best_price(db, SPORT, "Arsenal", "Chelsea", KICKOFF, "btts_yes")
+
+    assert price is not None
+    assert price.price == 1.8
+
+
 def test_check_edge_is_none_when_there_is_no_price_to_check_against(db):
     assert check_edge(db, SPORT, "Arsenal", "Chelsea", KICKOFF, "home_win", model_prob=0.6) is None
 
@@ -94,3 +123,16 @@ def test_check_edge_can_be_negative_when_the_model_likes_it_less_than_the_market
 
     assert result.edge < 0
     assert result.edge == 0.4 - 0.5
+
+
+def test_check_edge_works_for_a_totals_market(db):
+    _odds(db, outcome="Over 2.5", price=2.0, market="totals")
+    _odds(db, outcome="Arsenal", price=2.0)
+    _odds(db, outcome="Draw", price=3.5)
+    _odds(db, outcome="Chelsea", price=4.0)
+
+    result = check_edge(db, SPORT, "Arsenal", "Chelsea", KICKOFF, "over_2.5", model_prob=0.6)
+
+    assert result is not None
+    assert result.market == "over_2.5"
+    assert result.edge == 0.6 - 0.5

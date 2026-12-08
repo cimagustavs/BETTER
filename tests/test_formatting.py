@@ -12,11 +12,24 @@ from bot.formatting import (
     format_pick_embed,
     format_recap_embed,
     format_record_embed,
+    market_label,
 )
 from bot.recap import RecapStats
 from models.live import LivePrediction
 
 KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
+
+
+def test_market_label_covers_h2h_and_btts():
+    assert market_label("home_win", "Arsenal", "Chelsea") == "Arsenal to win"
+    assert market_label("draw", "Arsenal", "Chelsea") == "Draw"
+    assert market_label("away_win", "Arsenal", "Chelsea") == "Chelsea to win"
+    assert market_label("btts_yes", "Arsenal", "Chelsea") == "Both teams to score: Yes"
+
+
+def test_market_label_formats_a_totals_line():
+    assert market_label("over_2.5", "Arsenal", "Chelsea") == "Over 2.5 goals"
+    assert market_label("under_1.5", "Arsenal", "Chelsea") == "Under 1.5 goals"
 
 
 def test_format_pick_embed_includes_the_disclaimer_and_key_numbers():

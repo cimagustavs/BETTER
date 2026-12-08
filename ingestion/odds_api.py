@@ -8,6 +8,16 @@ Region is `eu` (sharp/market-average consensus), not `us` like the original -- p
 LVBet turned out to have no developer API and isn't in The Odds API's bookmaker list under any
 region, so there's no single "main book" dependency; the EV pathway compares the model's
 probability against this market consensus instead.
+
+Markets requested: `h2h`, `totals`, `btts` (totals/btts added 2026-12-08, per your "every single
+bet analysed" request -- `models/live.py` already computes real over/under and BTTS
+probabilities, but had nothing real to check them against until now). `(unverified)`: the exact
+"totals"/"btts" market key names and their tier availability are per The Odds API's documented
+market list, not confirmed against a live response in this session. `store()` only ever persists
+market keys it recognizes (see `KNOWN_MARKET_KEYS`) -- a key the account isn't entitled to, or
+that The Odds API renames, degrades to "no extra rows for that market," never a crash. A totals
+line is stored as "Over 2.5"/"Under 2.5" (outcome name + the market's own "point" field), matching
+`ingestion/event_linking.outcome_name`'s own `:g` formatting so the two sides round-trip exactly.
 """
 import os
 from datetime import datetime, timezone
@@ -32,7 +42,8 @@ FOOTBALL_SPORT_KEYS = [
 UFC_SPORT_KEY = "mma_mixed_martial_arts"
 
 REGION = "eu"
-MARKETS = "h2h"
+MARKETS = "h2h,totals,btts"
+KNOWN_MARKET_KEYS = {"h2h", "totals", "btts"}
 
 
 class OddsApiSource(IngestionSource):
@@ -73,18 +84,25 @@ class OddsApiSource(IngestionSource):
                 for bookmaker in event.get("bookmakers", []):
                     book_name = bookmaker.get("key") or bookmaker.get("title", "unknown")
                     for market in bookmaker.get("markets", []):
-                        if market.get("key") != "h2h":
-                            continue
+                        market_key = market.get("key")
+                        if market_key not in KNOWN_MARKET_KEYS:
+                            continue  # not one of ours, or not on this plan -- never a crash
                         for outcome in market.get("outcomes", []):
                             price = outcome.get("price")
                             if price is None:
                                 continue
+                            outcome_name = outcome.get("name", "")
+                            if market_key == "totals":
+                                point = outcome.get("point")
+                                if point is None:
+                                    continue  # a totals outcome with no line isn't gradeable
+                                outcome_name = f"{outcome_name} {point:g}"
                             db.add(OddsHistory(
                                 sport=self.sport,
                                 event_id=event_id,
                                 bookmaker=book_name,
-                                market="h2h",
-                                outcome=outcome.get("name", ""),
+                                market=market_key,
+                                outcome=outcome_name,
                                 price=price,
                                 observed_at=now,
                             ))
