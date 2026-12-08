@@ -210,6 +210,20 @@ probability at each line. `(unverified)`: "spreads" is The Odds API's own docume
 for a point-spread/handicap market, not confirmed against a live response in this session -- same
 caveat as `totals`/`btts` above. 224 tests passing (up from 217), 0 regressions.
 
+**Free/Silver VIP channel-visibility split (added 2026-12-08, per your request):** free members
+now see only the channels you list as free; Silver VIP members see those plus the Silver VIP
+channels (confirmed with you: additive, not Silver-only, since paid tiers shouldn't see less than
+free). New `bot/channel_access.py` (`parse_channel_ids`, `access_plan` -- pure, discord.py-free
+tier logic) and `bot/client.py`'s `sync_channel_access()`, which applies it via real
+`channel.set_permissions(...)` calls on every bot connect/reconnect -- safe to re-run every time
+(idempotent) and self-healing if someone edits a managed channel's permissions by hand in between.
+Only the channels you list in the two new env vars are ever touched; Gold VIP's own channels and
+everything else are left exactly as configured today -- that wasn't part of this request. New env
+vars: `SILVER_VIP_ROLE_ID` (the Silver VIP role already exists on your server -- you confirmed
+that, so no new ticket-purchase flow was built, just the role-ID wiring, same manual-payment model
+as `GOLD_VIP_ROLE_ID`), `FREE_CHANNEL_IDS`, `SILVER_CHANNEL_IDS` (comma-separated channel IDs --
+see `.env.example`). 237 tests passing (up from 224), 0 regressions.
+
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
 payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`
