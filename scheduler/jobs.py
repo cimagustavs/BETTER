@@ -28,19 +28,30 @@ a fixture's eligibility (scheduler/picks.py's lead window) is time-sensitive in 
 settlement/drift/retrain are not. Runs after odds_and_fixtures in the same scheduler so a freshly
 ingested price is available the same cycle a fixture crosses into its lead window, not one cycle
 later.
+
+Corners/cards real pricing (added 2026-12-08, `ingestion.odds_api.OddsApiEventMarketsSource`)
+piggybacks on the SAME `odds_and_fixtures_tick`, right after the bulk odds fetch, rather than
+getting its own scheduler job -- `_upcoming_extra_market_event_refs` below resolves which
+fixtures are already inside the picks lead window (same `pick_lead_window_hours` config
+scheduler/picks.py itself reads) and only fetches per-event corners/cards odds for those, since
+that fetch costs one real API call per EVENT rather than the one call per sport_key every other
+market rides on. Running it after the bulk fetch matters: `find_event_id` below needs the h2h
+OddsHistory rows that fetch just wrote to resolve a Fixture to The Odds API's own event id.
 """
 from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 
+from config import get_float
 from db.models import Fixture
 from db.session import get_session
 from ingestion.api_football import api_football_source
+from ingestion.event_linking import find_event_id
 from ingestion.football_data import football_data_source
-from ingestion.odds_api import football_source, ufc_source
+from ingestion.odds_api import SPORT_KEY_BY_COMPETITION_CODE, event_markets_source, football_source, ufc_source
 from logging_setup import get_logger
 from monitoring.drift import check_drift
-from scheduler.picks import generate_picks_for_upcoming
+from scheduler.picks import DEFAULT_LEAD_WINDOW_HOURS, PRIMARY_COMPETITION_CODE, generate_picks_for_upcoming
 from scheduler.retrain import retrain_football
 from scheduler.settlement import settle_pending_picks
 
@@ -59,12 +70,47 @@ def _match_day_soon(db) -> bool:
     ).first() is not None
 
 
+def _upcoming_extra_market_event_refs(db) -> list[tuple[str, str]]:
+    """`(sport_key, odds_api_event_id)` pairs for fixtures about to enter scheduler/picks.py's own
+    lead window -- scoped to `PRIMARY_COMPETITION_CODE` ("PL") since that's the only competition
+    real pick generation covers today (see scheduler/picks.py's own docstring). A fixture that
+    hasn't been linked to an odds-api event yet (no h2h rows observed close enough to its kickoff)
+    is silently skipped -- there's no event id to call the per-event endpoint with, and that's the
+    normal state for a fixture odds_api.py hasn't captured h2h for yet, never an error."""
+    sport_key = SPORT_KEY_BY_COMPETITION_CODE.get(PRIMARY_COMPETITION_CODE)
+    if sport_key is None:
+        return []
+
+    lead_window_hours = get_float(db, "pick_lead_window_hours", DEFAULT_LEAD_WINDOW_HOURS)
+    now = datetime.now(timezone.utc)
+    cutoff = now + timedelta(hours=lead_window_hours)
+    fixtures = (
+        db.query(Fixture)
+        .filter(
+            Fixture.sport == "football", Fixture.competition_code == PRIMARY_COMPETITION_CODE,
+            Fixture.status == "SCHEDULED", Fixture.kickoff_utc > now, Fixture.kickoff_utc <= cutoff,
+        )
+        .all()
+    )
+
+    refs = []
+    for fixture in fixtures:
+        event_id = find_event_id(db, "football", fixture.home_name, fixture.away_name, fixture.kickoff_utc)
+        if event_id is not None:
+            refs.append((sport_key, event_id))
+    return refs
+
+
 def odds_and_fixtures_tick() -> None:
     db = get_session()
     try:
         football_source().run(db)
         ufc_source().run(db)
         football_data_source().run(db)
+
+        event_refs = _upcoming_extra_market_event_refs(db)
+        if event_refs:
+            event_markets_source().run(db, event_refs=event_refs)
 
         if _match_day_soon(db):
             api_football_source().run(db)

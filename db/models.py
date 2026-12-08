@@ -131,6 +131,11 @@ class Result(Base):
     # CLV is only ever populated going forward, not retroactively (see PLAN.md).
     home_corners: Mapped[int | None] = mapped_column(Integer, nullable=True)
     away_corners: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Card counts (added 2026-12-08, models/baselines/football_cards.py): yellow + red summed per
+    # team, same nullable/forward-only discipline as corners above -- ingestion/api_football.py's
+    # _store_cards is the only writer.
+    home_cards: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    away_cards: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     fixture: Mapped["Fixture"] = relationship()
 

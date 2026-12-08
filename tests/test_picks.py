@@ -34,8 +34,30 @@ def _insert_history(db, matches: list[MatchRecord]) -> None:
         )
         db.add(fixture)
         db.flush()
-        db.add(Result(fixture_id=fixture.id, home_score=m.home_goals, away_score=m.away_goals))
+        db.add(Result(
+            fixture_id=fixture.id, home_score=m.home_goals, away_score=m.away_goals,
+            home_corners=m.home_corners, away_corners=m.away_corners,
+            home_cards=m.home_cards, away_cards=m.away_cards,
+        ))
     db.flush()
+
+
+def _gen_history_with_corners_and_cards(n: int = 60) -> list[MatchRecord]:
+    # same shape as _gen_history, plus real corners/cards counts so models/live.py actually
+    # produces non-None corners_over_under/cards_over_under predictions to generate candidates from.
+    matches = []
+    date = HISTORY_START
+    for i in range(n):
+        home, away = TEAMS[i % 4], TEAMS[(i + 1) % 4]
+        hg, ag = (i * 7) % 4, (i * 3 + 1) % 4
+        hcorner, acorner = (i * 5) % 8 + 4, (i * 2) % 6 + 3
+        hcard, acard = (i * 3) % 4 + 1, (i * 2) % 3 + 1
+        matches.append(MatchRecord(
+            date=date, home=home, away=away, home_goals=hg, away_goals=ag,
+            home_corners=hcorner, away_corners=acorner, home_cards=hcard, away_cards=acard,
+        ))
+        date += timedelta(days=3)
+    return matches
 
 
 def _promote_poisson_champion(db, alpha: float = 0.3):
@@ -98,6 +120,28 @@ def _generous_handicap_odds(db, home: str, away: str, line: float = 0.5, price: 
             sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle", market="spreads",
             outcome=outcome, price=price, observed_at=now,
         ))
+    db.flush()
+
+
+def _generous_corners_odds(db, lines=(8.5, 9.5, 10.5, 11.5), price: float = 100.0):
+    now = datetime.now(timezone.utc)
+    for line in lines:
+        for outcome in (f"Over {line:g}", f"Under {line:g}"):
+            db.add(OddsHistory(
+                sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle",
+                market="alternate_totals_corners", outcome=outcome, price=price, observed_at=now,
+            ))
+    db.flush()
+
+
+def _generous_cards_odds(db, lines=(2.5, 3.5, 4.5, 5.5), price: float = 100.0):
+    now = datetime.now(timezone.utc)
+    for line in lines:
+        for outcome in (f"Over {line:g}", f"Under {line:g}"):
+            db.add(OddsHistory(
+                sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle",
+                market="alternate_totals_cards", outcome=outcome, price=price, observed_at=now,
+            ))
     db.flush()
 
 
@@ -311,6 +355,42 @@ def test_tier_is_free_when_model_prob_cannot_clear_either_threshold(db):
     generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
 
     assert db.query(Pick).one().tier == "free"
+
+
+def test_generates_independent_picks_for_corners_and_cards_when_data_and_odds_exist(db):
+    history = _gen_history_with_corners_and_cards()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    _generous_corners_odds(db)
+    _generous_cards_odds(db)
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    # 1 h2h + one per corners line (4) + one per cards line (4)
+    assert len(created) == 9
+    markets = [pick.market for pick in created]
+    assert len(set(markets)) == 9
+    assert sum(m.startswith("corners_over_") or m.startswith("corners_under_") for m in markets) == 4
+    assert sum(m.startswith("cards_over_") or m.startswith("cards_under_") for m in markets) == 4
+
+
+def test_skips_corners_and_cards_when_no_real_count_history_exists_yet(db):
+    # the default _gen_history has no real corners/cards counts -- models/live.py must return
+    # None for both, so even with generous odds seeded no corners/cards candidates are produced.
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    _generous_corners_odds(db)
+    _generous_cards_odds(db)
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    markets = [pick.market for pick in created]
+    assert not any(m.startswith("corners_") or m.startswith("cards_") for m in markets)
 
 
 def test_model_prob_and_market_match_the_poisson_elo_champions_own_best_outcome(db):

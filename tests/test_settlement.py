@@ -7,7 +7,10 @@ SPORT = "football"
 KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
 
 
-def _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1, kickoff=KICKOFF):
+def _fixture(
+    db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1, kickoff=KICKOFF,
+    home_corners=None, away_corners=None, home_cards=None, away_cards=None,
+):
     fixture = Fixture(
         sport=SPORT, source="football_data", source_event_id=event_id,
         competition_code="PL", competition_name="Premier League",
@@ -15,7 +18,11 @@ def _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, 
     )
     db.add(fixture)
     db.flush()
-    db.add(Result(fixture_id=fixture.id, home_score=home_score, away_score=away_score))
+    db.add(Result(
+        fixture_id=fixture.id, home_score=home_score, away_score=away_score,
+        home_corners=home_corners, away_corners=away_corners,
+        home_cards=home_cards, away_cards=away_cards,
+    ))
     db.flush()
     return fixture
 
@@ -79,6 +86,81 @@ def test_settles_handicap_markets(db):
     assert db.query(Settlement).filter(Settlement.pick_id == home_minus_2_5.id).one().hit is False
     assert db.query(Settlement).filter(Settlement.pick_id == away_plus_1_5.id).one().hit is False
     assert db.query(Settlement).filter(Settlement.pick_id == away_plus_2_5.id).one().hit is True
+
+
+def test_settles_corners_and_cards_markets(db):
+    _fixture(db, home_score=2, away_score=1, home_corners=7, away_corners=3, home_cards=2, away_cards=1)
+    corners_over = _pick(db, market="corners_over_9.5", book_price=1.9)  # total=10 -> over hits
+    corners_under = _pick(db, market="corners_under_9.5", book_price=1.9)  # misses
+    cards_over = _pick(db, market="cards_over_3.5", book_price=1.9)  # total=3 -> over misses
+    cards_under = _pick(db, market="cards_under_3.5", book_price=1.9)  # hits
+
+    settle_pending_picks(db)
+
+    assert db.query(Settlement).filter(Settlement.pick_id == corners_over.id).one().hit is True
+    assert db.query(Settlement).filter(Settlement.pick_id == corners_under.id).one().hit is False
+    assert db.query(Settlement).filter(Settlement.pick_id == cards_over.id).one().hit is False
+    assert db.query(Settlement).filter(Settlement.pick_id == cards_under.id).one().hit is True
+
+
+def test_corners_and_cards_picks_are_left_unsettled_when_the_real_count_has_not_arrived(db):
+    # fixture finished (home_score/away_score known) but api_football.py hasn't populated
+    # home_corners/away_corners/home_cards/away_cards yet -- must be skipped, not graded wrong,
+    # and retried on a later settlement tick (see _market_hit's own docstring).
+    _fixture(db, home_score=2, away_score=1)
+    _pick(db, market="corners_over_9.5", book_price=1.9)
+    _pick(db, market="cards_over_3.5", book_price=1.9)
+
+    n = settle_pending_picks(db)
+
+    assert n == 0
+    assert db.query(Settlement).count() == 0
+
+
+def test_clv_is_computed_for_a_corners_pick_when_a_closing_price_was_captured(db):
+    _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1,
+              home_corners=7, away_corners=3)
+    pick = _pick(db, event_id="fd-1", market="corners_over_9.5", book_price=2.0, book_name="pinnacle")
+    db.add_all([
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Arsenal", price=1.8, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Draw", price=3.5, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Chelsea", price=4.0, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="alternate_totals_corners",
+                    outcome="Over 9.5", price=1.95, observed_at=KICKOFF - timedelta(hours=1)),
+    ])
+    db.flush()
+
+    settle_pending_picks(db)
+
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.closing_price == 1.95
+    assert settlement.clv == (1 / 1.95) - (1 / 2.0)
+
+
+def test_clv_is_computed_for_a_cards_pick_when_a_closing_price_was_captured(db):
+    _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1,
+              home_cards=2, away_cards=1)
+    pick = _pick(db, event_id="fd-1", market="cards_under_3.5", book_price=2.0, book_name="pinnacle")
+    db.add_all([
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Arsenal", price=1.8, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Draw", price=3.5, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Chelsea", price=4.0, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="alternate_totals_cards",
+                    outcome="Under 3.5", price=2.05, observed_at=KICKOFF - timedelta(hours=1)),
+    ])
+    db.flush()
+
+    settle_pending_picks(db)
+
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.closing_price == 2.05
+    assert settlement.clv == (1 / 2.05) - (1 / 2.0)
 
 
 def test_clv_is_computed_for_a_handicap_pick_when_a_closing_price_was_captured(db):

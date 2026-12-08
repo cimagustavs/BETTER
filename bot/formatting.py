@@ -43,7 +43,8 @@ def market_label(market: str, home_team: str, away_team: str) -> str:
     Handicap lines (added the same day, per your "go further with all the bets it analyses"
     request) format as the team's own name plus its signed line, e.g. "Arsenal -0.5" -- the
     standard Asian-handicap display convention, same signed format `ingestion/odds_api.py` stores
-    and `ingestion/event_linking.outcome_name` resolves."""
+    and `ingestion/event_linking.outcome_name` resolves. Corners/cards lines (same day) fall
+    through to `_over_under_label`, the same per-line reasoning as goals' over/under."""
     labels = {
         "home_win": f"{home_team} to win", "draw": "Draw", "away_win": f"{away_team} to win",
         "btts_yes": "Both teams to score: Yes", "btts_no": "Both teams to score: No",
@@ -62,7 +63,19 @@ def market_label(market: str, home_team: str, away_team: str) -> str:
             return market
         team = home_team if is_home else away_team
         return f"{team} {line:+g}"
+    if market.startswith("corners_over_") or market.startswith("corners_under_"):
+        return _over_under_label(market, "corners_over_", "corners_under_", "corners")
+    if market.startswith("cards_over_") or market.startswith("cards_under_"):
+        return _over_under_label(market, "cards_over_", "cards_under_", "cards")
     return market
+
+
+def _over_under_label(market: str, over_prefix: str, under_prefix: str, noun: str) -> str:
+    """Shared by corners/cards (added 2026-12-08) -- same "Over 9.5 <noun>" shape, just a
+    market-specific prefix instead of the generic goals "over_"/"under_" above."""
+    is_over = market.startswith(over_prefix)
+    line = market[len(over_prefix):] if is_over else market[len(under_prefix):]
+    return f"{'Over' if is_over else 'Under'} {line} {noun}"
 
 
 def format_pick_embed(
@@ -136,13 +149,19 @@ def format_match_embed(
         {"name": "\U0001f3af Likely Scores", "value": scores_field, "inline": True},
         {"name": "⚖️ Handicap", "value": handicap_field, "inline": True},
     ]
-    # Corners (added 2026-12-08): display-only, and None whenever there isn't enough REAL corner
-    # history yet (see models/baselines/football_corners.py's own docstring for why that's most
-    # of the time right now) -- omitted entirely rather than shown as a placeholder/zero.
+    # Corners/cards (corners added 2026-12-08, now priced for real -- see
+    # models/baselines/football_corners.py's own docstring for the same-day correction; cards
+    # added the same day, same treatment from the start): both None whenever there isn't enough
+    # REAL corner/card history yet, which is most of the time right now since both can only ever
+    # populate going forward -- omitted entirely rather than shown as a placeholder/zero.
     cou = prediction.corners_over_under
     if cou:
         corners_field = "\n".join(f"Over {line:g}  `{sides['over']*100:.0f}%`" for line, sides in sorted(cou.items()))
-        fields.append({"name": "\U0001f6a9 Corners (model only, no real price)", "value": corners_field, "inline": True})
+        fields.append({"name": "\U0001f6a9 Corners", "value": corners_field, "inline": True})
+    cardsou = prediction.cards_over_under
+    if cardsou:
+        cards_field = "\n".join(f"Over {line:g}  `{sides['over']*100:.0f}%`" for line, sides in sorted(cardsou.items()))
+        fields.append({"name": "\U0001f7e8 Cards", "value": cards_field, "inline": True})
 
     return {
         "title": f"⚽ {home_team}  vs  {away_team}",

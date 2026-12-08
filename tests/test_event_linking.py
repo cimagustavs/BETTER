@@ -99,6 +99,13 @@ def test_outcome_name_is_none_for_a_market_it_does_not_recognize():
     assert outcome_name("asian_handicap_home", "Arsenal", "Chelsea") is None
 
 
+def test_outcome_name_resolves_corners_and_cards():
+    assert outcome_name("corners_over_9.5", "Arsenal", "Chelsea") == "Over 9.5"
+    assert outcome_name("corners_under_10.5", "Arsenal", "Chelsea") == "Under 10.5"
+    assert outcome_name("cards_over_3.5", "Arsenal", "Chelsea") == "Over 3.5"
+    assert outcome_name("cards_under_4.5", "Arsenal", "Chelsea") == "Under 4.5"
+
+
 def test_odds_market_key_groups_each_pick_market():
     assert odds_market_key("home_win") == "h2h"
     assert odds_market_key("draw") == "h2h"
@@ -109,4 +116,8 @@ def test_odds_market_key_groups_each_pick_market():
     assert odds_market_key("under_1.5") == "totals"
     assert odds_market_key("home_handicap_-1.5") == "spreads"
     assert odds_market_key("away_handicap_1.5") == "spreads"
+    assert odds_market_key("corners_over_9.5") == "alternate_totals_corners"
+    assert odds_market_key("corners_under_10.5") == "alternate_totals_corners"
+    assert odds_market_key("cards_over_3.5") == "alternate_totals_cards"
+    assert odds_market_key("cards_under_4.5") == "alternate_totals_cards"
     assert odds_market_key("asian_handicap_home") is None

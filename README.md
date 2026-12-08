@@ -127,9 +127,11 @@ and plan-tier availability haven't been confirmed against a live response; an un
 unentitled market key is silently skipped during ingestion rather than crashing.
 
 **Corners, model only, no real price (added 2026-12-08, per your request -- "Analyse corners
-aswel"):** no real bookmaker price for corners exists in this project's odds source (The Odds API
-doesn't list a corners market for soccer, `(unverified)`), so this is display-only in `/match`,
-never a Pick -- `scheduler/picks.py` is untouched. `ingestion/api_football.py` fetches each
+aswel"):** ~~no real bookmaker price for corners exists in this project's odds source (The Odds API
+doesn't list a corners market for soccer, `(unverified)`)~~ **corrected the same day, see "Real
+corners pricing + new cards market" below -- that claim was wrong**, so this ~~is display-only in
+`/match`, never a Pick -- `scheduler/picks.py` is untouched~~ **(corrected below: real Picks now
+get created once a real price exists)**. `ingestion/api_football.py` fetches each
 finished fixture's corner-kick counts (API-Football's `/fixtures/statistics`) onto the new
 nullable `Result.home_corners`/`away_corners` columns, going forward only (no backfill, same as
 `odds_history`'s CLV). `models/baselines/football_corners.py` is an independent-Poisson model
@@ -137,6 +139,34 @@ nullable `Result.home_corners`/`away_corners` columns, going forward only (no ba
 correction) that returns `None` -- and is expected to, for a long while -- until enough matches
 with real corner data accumulate; no backtest exists yet since there's no historical corner data
 to walk forward over. 201 tests passing (up from 191), 0 regressions.
+
+**Real corners pricing + new cards market (added 2026-12-08, later the same session, per your
+"finally make the other betting options like corners; asian handicap; cards; goal handicap"
+request):** the "no real price" premise above was wrong -- it came from a DNS check that failed
+(the host wasn't allowlisted yet in this session) and got misread as "no market exists" instead of
+"couldn't check." The Odds API's own live docs confirm `alternate_totals_corners` and
+`alternate_totals_cards` markets exist for soccer, just not on the bulk `/sports/{sport}/odds`
+endpoint already used for h2h/totals/btts/spreads -- they need a separate per-EVENT call
+(`/sports/{sport}/events/{eventId}/odds`), one real API call per fixture rather than per sport_key.
+New `OddsApiEventMarketsSource` (`ingestion/odds_api.py`) makes that call, scoped only to fixtures
+already inside `scheduler/picks.py`'s own lead window (`scheduler/jobs.py`'s
+`_upcoming_extra_market_event_refs()`, run right after the bulk odds fetch each tick) to bound the
+extra quota cost. Total cards is a brand-new market built the same way -- new
+`Result.home_cards`/`away_cards` columns, new `models/baselines/football_cards.py` (same
+independent-Poisson approach as corners, `CARD_LINES = (2.5, 3.5, 4.5, 5.5)`), and
+`ingestion/api_football.py` now sums "Yellow Cards" + "Red Cards" per team from
+`/fixtures/statistics` into it (either stat missing for a team means that team's total is
+unavailable, never assumed zero). `scheduler/picks.py`, `scheduler/settlement.py`, and
+`bot/formatting.py` all gained matching corners/cards branches, mirroring the existing
+totals/btts/handicap pattern exactly -- corners' `/match` embed field lost its "(model only, no
+real price)" wording now that the price is real, and cards gets its own new, independently-optional
+"🟨 Cards" field. "Goal handicap" from your request is read as your own phrasing for the Asian
+handicap feature above, not a fifth market -- flagged here in case that reading is wrong.
+`(unverified)`: whether `eu`-region bookmakers actually carry these two markets for the tracked
+competitions hasn't been confirmed against a live response (no API key available locally); API-
+Football's own domain blocks this session's non-browser requests with a Cloudflare challenge, so
+the "Yellow Cards"/"Red Cards" stat-type strings are corroborated via secondary sources rather than
+a live response too. 260 tests passing (up from 239), 0 regressions.
 
 **Community role via rules-agreement gate (added 2026-12-08, per your request; mechanism switched
 from a button to a reaction later the same day -- see below for the current mechanism):** set

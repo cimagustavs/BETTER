@@ -9,8 +9,11 @@ outcome -- the admin-tunable successor to signal_bot.py's hardcoded `PREMIUM_THR
 **Every market this job is willing to check a real price for, not just the winner** (changed
 2026-12-08, per your "every single bet analysed... not only under over or winner" request, and
 widened the same day to Asian handicap per your "go further with all the bets it analyses"
-request): h2h (home_win/draw/away_win), every over/under line `models/live.py` reports a number
-for, BTTS, and handicap (half-goal lines only -- see `football_poisson_elo.HANDICAP_LINES`).
+request, then again to corners and cards once `ingestion/odds_api.OddsApiEventMarketsSource` gave
+either a real price): h2h (home_win/draw/away_win), every over/under line `models/live.py` reports
+a number for, BTTS, handicap (half-goal lines only -- see `football_poisson_elo.HANDICAP_LINES`),
+and total corners/total cards (`_corners_candidates`/`_cards_candidates` -- both frequently empty
+right now, same real-data gap their own baseline modules document).
 `_candidate_markets` builds one candidate per *independent* market -- the two sides of the same
 market (home_win vs. draw vs. away_win; over 2.5 vs. under 2.5; btts_yes vs. btts_no; home -1.5 vs.
 away +1.5) are mutually exclusive descriptions of one bet, so only the stronger side of each is
@@ -113,6 +116,37 @@ def _handicap_candidates(prediction) -> list[tuple[str, float]]:
     return candidates
 
 
+def _corners_candidates(prediction) -> list[tuple[str, float]]:
+    """One candidate per total-corners LINE, same reasoning as `_totals_candidates` -- but only
+    when `models/live.py` actually produced a corners prediction (None until enough matches with
+    REAL corner counts exist -- see `models/baselines/football_corners.py`'s own docstring, which
+    is most of the time right now since that can only ever populate going forward)."""
+    if not prediction.corners_over_under:
+        return []
+    candidates = []
+    for line, sides in prediction.corners_over_under.items():
+        over_prob, under_prob = sides["over"], sides["under"]
+        if over_prob >= under_prob:
+            candidates.append((f"corners_over_{line:g}", over_prob))
+        else:
+            candidates.append((f"corners_under_{line:g}", under_prob))
+    return candidates
+
+
+def _cards_candidates(prediction) -> list[tuple[str, float]]:
+    """Same as `_corners_candidates`, for total cards (`models/baselines/football_cards.py`)."""
+    if not prediction.cards_over_under:
+        return []
+    candidates = []
+    for line, sides in prediction.cards_over_under.items():
+        over_prob, under_prob = sides["over"], sides["under"]
+        if over_prob >= under_prob:
+            candidates.append((f"cards_over_{line:g}", over_prob))
+        else:
+            candidates.append((f"cards_under_{line:g}", under_prob))
+    return candidates
+
+
 def _candidate_markets(prediction) -> list[tuple[str, float]]:
     """Every market this job is willing to check a real price for this tick -- one candidate per
     independent market, never both sides of the same one (see module docstring and each helper
@@ -120,6 +154,7 @@ def _candidate_markets(prediction) -> list[tuple[str, float]]:
     return [
         _h2h_candidate(prediction), _btts_candidate(prediction),
         *_totals_candidates(prediction), *_handicap_candidates(prediction),
+        *_corners_candidates(prediction), *_cards_candidates(prediction),
     ]
 
 
