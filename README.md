@@ -150,6 +150,15 @@ wording/behavior can't drift between the two. The rules text is a DRAFT template
 edit it before this goes live for real. Left unset, no rules message is posted and the role can
 only be granted manually. 212 tests passing (up from 204), 0 regressions.
 
+**Rules-gate button fix (fixed 2026-12-08, found in your live testing):** the first real "I Agree"
+click on the deployed bot failed with Discord's "The application didn't respond in time" --
+`agree()` was granting the role (a real API call) *before* acknowledging the interaction, so any
+slip past Discord's 3-second ACK window timed the click out with no feedback at all. Fixed by
+deferring the interaction immediately, before any slow work, and replying via `interaction.followup`
+from then on (a 15-minute window instead of 3 seconds); also added a catch-all so an unexpected
+error still reaches the member as a message instead of another silent timeout. 218 tests passing
+(up from 212), 0 regressions.
+
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
 payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`
