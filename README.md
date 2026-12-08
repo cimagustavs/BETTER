@@ -114,7 +114,37 @@ honest backtest; a deep MLP that was built, backtested, and gated off for not be
 baseline; the self-learning loop -- settlement/CLV capture, model registry + rollback, scheduled
 retraining with a champion/challenger gate, and drift monitoring with auto-pause; and the
 Discord features -- `bot/client.py`'s merged bot process, `/picks /match /record /model /bankroll
-/betslip` + admin slash commands, and a weekly P/L recap chart). UFC is dropped from scope for now
+/betslip /buy_vip` + admin slash commands, and a weekly P/L recap chart).
+
+**Every single bet analysed, not just the winner (added 2026-12-08, per your request):**
+`ingestion/odds_api.py` now ingests `totals`/`btts` real bookmaker prices alongside `h2h`, and
+`scheduler/picks.py` checks ALL of them for an edge -- h2h, every over/under line
+`models/live.py` reports a real probability for, and BTTS -- posting one independent Pick per
+market that clears `min_edge` on its own, not just the single best 1X2 outcome. A fixture can now
+get more than one Pick per tick. Asian handicap/spreads are still not covered (no model output
+for them exists yet). `(unverified)`: The Odds API's exact `totals`/`btts` market key names and
+plan-tier availability haven't been confirmed against a live response; an unrecognized/unentitled
+market key is silently skipped during ingestion rather than crashing.
+
+**Corners, model only, no real price (added 2026-12-08, per your request -- "Analyse corners
+aswel"):** no real bookmaker price for corners exists in this project's odds source (The Odds API
+doesn't list a corners market for soccer, `(unverified)`), so this is display-only in `/match`,
+never a Pick -- `scheduler/picks.py` is untouched. `ingestion/api_football.py` fetches each
+finished fixture's corner-kick counts (API-Football's `/fixtures/statistics`) onto the new
+nullable `Result.home_corners`/`away_corners` columns, going forward only (no backfill, same as
+`odds_history`'s CLV). `models/baselines/football_corners.py` is an independent-Poisson model
+(same approach as the existing `football_poisson_elo`, without the goals-specific Dixon-Coles
+correction) that returns `None` -- and is expected to, for a long while -- until enough matches
+with real corner data accumulate; no backtest exists yet since there's no historical corner data
+to walk forward over. 201 tests passing (up from 191), 0 regressions.
+
+`/buy_vip` opens a
+private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
+payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`
+grants the role and closes the ticket once you've confirmed the transfer yourself (`/admin
+close_ticket` closes one without granting a role, e.g. an abandoned ticket). Needs `GOLD_VIP_ROLE_ID`
+and `SOL_WALLET_ADDRESS` set (see `.env.example`) or `/buy_vip` tells the customer it isn't set up
+yet rather than failing silently. UFC is dropped from scope for now
 -- see `PLAN.md`'s Open Questions, item 3. **None of Phase 5 has run against a real Discord server
 yet**, and the live production bot (`signal_bot.py`, still what Railway's `Procfile` runs) has
 not been cut over to `bot/client.py` -- that's a deliberate, separate decision, not an oversight;

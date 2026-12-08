@@ -17,13 +17,22 @@ from db.models import Fixture, Result
 @dataclass(frozen=True)
 class MatchRecord:
     """A finished match, decoupled from any particular data source's JSON shape -- this is what
-    features/models actually consume, not raw football-data.org or API-Football payloads."""
+    features/models actually consume, not raw football-data.org or API-Football payloads.
+
+    `home_corners`/`away_corners` (added 2026-12-08) are None for almost every match in the
+    database today: they only exist for matches ingested after `ingestion/api_football.py`
+    started fetching fixture statistics, which is most matches going forward, never a historical
+    backfill -- see `db.models.Result`'s own docstring for why. Callers that need real corner
+    counts (`models/baselines/football_corners.py`) must filter these out themselves; this
+    dataclass doesn't hide that the data might not be there."""
 
     date: datetime
     home: str
     away: str
     home_goals: int
     away_goals: int
+    home_corners: int | None = None
+    away_corners: int | None = None
 
 
 def load_finished_matches(
@@ -47,6 +56,7 @@ def load_finished_matches(
         MatchRecord(
             date=fixture.kickoff_utc, home=fixture.home_name, away=fixture.away_name,
             home_goals=result.home_score, away_goals=result.away_score,
+            home_corners=result.home_corners, away_corners=result.away_corners,
         )
         for fixture, result in rows
     ]

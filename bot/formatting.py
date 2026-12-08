@@ -37,11 +37,19 @@ def _discord_timestamp(kickoff_utc: datetime) -> str:
 
 def market_label(market: str, home_team: str, away_team: str) -> str:
     """Public: `bot/commands/betslip.py` reuses this to describe a `Pick.market` as a leg
-    without duplicating the mapping."""
-    return {
+    without duplicating the mapping. Over/under lines (added 2026-12-08, alongside real pricing
+    for them -- see `scheduler/picks.py`) fall through to the generic `Over 2.5`/`Under 2.5`
+    formatting rather than the dict, since there's one line per goal threshold, not a fixed set."""
+    labels = {
         "home_win": f"{home_team} to win", "draw": "Draw", "away_win": f"{away_team} to win",
         "btts_yes": "Both teams to score: Yes", "btts_no": "Both teams to score: No",
-    }.get(market, market)
+    }
+    if market in labels:
+        return labels[market]
+    if market.startswith("over_") or market.startswith("under_"):
+        side, _, line = market.partition("_")
+        return f"{side.capitalize()} {line} goals"
+    return market
 
 
 def format_pick_embed(
@@ -102,16 +110,25 @@ def format_match_embed(
         f"_from: {', '.join(prediction.models_combined)}_"
     )
 
+    fields = [
+        {"name": "\U0001f4ca Match Result", "value": result_field, "inline": True},
+        {"name": "\U0001f945 Goals", "value": goals_field, "inline": True},
+        {"name": "\U0001f3af Likely Scores", "value": scores_field, "inline": True},
+    ]
+    # Corners (added 2026-12-08): display-only, and None whenever there isn't enough REAL corner
+    # history yet (see models/baselines/football_corners.py's own docstring for why that's most
+    # of the time right now) -- omitted entirely rather than shown as a placeholder/zero.
+    cou = prediction.corners_over_under
+    if cou:
+        corners_field = "\n".join(f"Over {line:g}  `{sides['over']*100:.0f}%`" for line, sides in sorted(cou.items()))
+        fields.append({"name": "\U0001f6a9 Corners (model only, no real price)", "value": corners_field, "inline": True})
+
     return {
         "title": f"⚽ {home_team}  vs  {away_team}",
         "description": f"\U0001f550 Kickoff: {_discord_timestamp(kickoff_utc)}",
         "color": 0x3498DB,
         "author": {"name": competition_name},
-        "fields": [
-            {"name": "\U0001f4ca Match Result", "value": result_field, "inline": True},
-            {"name": "\U0001f945 Goals", "value": goals_field, "inline": True},
-            {"name": "\U0001f3af Likely Scores", "value": scores_field, "inline": True},
-        ],
+        "fields": fields,
         "footer": {"text": DISCLAIMER},
     }
 

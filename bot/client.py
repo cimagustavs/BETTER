@@ -54,7 +54,7 @@ PICK_POST_INTERVAL_SECONDS = int(os.environ.get("PICK_POST_INTERVAL_SECONDS", "6
 COMMAND_EXTENSIONS = (
     "bot.commands.picks", "bot.commands.match", "bot.commands.record",
     "bot.commands.model", "bot.commands.bankroll", "bot.commands.admin", "bot.commands.health",
-    "bot.commands.betslip",
+    "bot.commands.betslip", "bot.commands.tickets",
 )  # bot.commands.fighter deferred along with UFC, per PLAN.md's Open Questions #3
 
 RECAP_CHANNEL_ID = os.environ.get("RECAP_CHANNEL_ID")

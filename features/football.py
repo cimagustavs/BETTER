@@ -27,12 +27,15 @@ ELO_DRAW_SCALE = 300.0
 FORM_HOME_ADV_PPG = 0.35
 
 
-def _shrunk_weighted_rates(
+def shrunk_weighted_rates(
     games: list[tuple], prior_for: float, prior_against: float,
 ) -> tuple[float, float]:
-    """Recency-weighted goals for/against, shrunk toward the league prior with PRIOR_STRENGTH
-    pseudo-matches. `games`: list of (date, goals_for, goals_against). Returns (gf_rate, ga_rate),
-    both strictly positive so a small sample can never zero out an opponent's expected goals."""
+    """Recency-weighted for/against rate, shrunk toward a league prior with PRIOR_STRENGTH
+    pseudo-matches. `games`: list of (date, for, against) -- goals here, but the math is equally
+    valid for any count stat (`models/baselines/football_corners.py` reuses this directly rather
+    than re-deriving the same recency-weighting, made public for exactly that reuse). Returns
+    (rate_for, rate_against), both strictly positive so a small sample can never zero out an
+    opponent's expected rate."""
     if not games:
         return prior_for, prior_against
     games_sorted = sorted(games, key=lambda g: g[0], reverse=True)
@@ -130,14 +133,14 @@ def build_team_stats(matches: list[MatchRecord], pooled: bool = False) -> dict |
 
         if pooled:
             all_games = h_games + a_games
-            gf, ga = _shrunk_weighted_rates(all_games, league_avg_goals, league_avg_goals)
+            gf, ga = shrunk_weighted_rates(all_games, league_avg_goals, league_avg_goals)
             attack = gf / league_avg_goals
             defense = ga / league_avg_goals
             home_attack = away_attack = attack
             home_defense = away_defense = defense
         else:
-            h_gf, h_ga = _shrunk_weighted_rates(h_games, league_avg_home_goals, league_avg_away_goals)
-            a_gf, a_ga = _shrunk_weighted_rates(a_games, league_avg_away_goals, league_avg_home_goals)
+            h_gf, h_ga = shrunk_weighted_rates(h_games, league_avg_home_goals, league_avg_away_goals)
+            a_gf, a_ga = shrunk_weighted_rates(a_games, league_avg_away_goals, league_avg_home_goals)
             home_attack = h_gf / league_avg_home_goals
             home_defense = h_ga / league_avg_away_goals
             away_attack = a_gf / league_avg_away_goals

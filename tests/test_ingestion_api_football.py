@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import responses
 
-from db.models import Fixture, Lineup
+from db.models import Fixture, Lineup, Result
 from ingestion.api_football import AF_BASE, LEAGUE_IDS, ApiFootballSource
 from ingestion.base import RateLimitedSession
 
@@ -19,6 +19,24 @@ PL_FIXTURES = {
             "fixture": {"id": 5001, "date": "2026-12-20T15:00:00+00:00"},
             "teams": {"home": {"name": "Arsenal"}, "away": {"name": "Chelsea"}},
         }
+    ]
+}
+
+PL_FIXTURES_FINISHED = {
+    "response": [
+        {
+            "fixture": {"id": 5001, "date": "2026-12-20T15:00:00+00:00", "status": {"short": "FT"}},
+            "teams": {
+                "home": {"id": 42, "name": "Arsenal"}, "away": {"id": 49, "name": "Chelsea"},
+            },
+        }
+    ]
+}
+
+STATISTICS = {
+    "response": [
+        {"team": {"id": 42}, "statistics": [{"type": "Shots on Goal", "value": 5}, {"type": "Corner Kicks", "value": 7}]},
+        {"team": {"id": 49}, "statistics": [{"type": "Corner Kicks", "value": 3}]},
     ]
 }
 
@@ -44,7 +62,7 @@ INJURIES = {
 }
 
 
-def _mock_league(code: str, fixtures=EMPTY_FIXTURES, lineups=None, injuries=None):
+def _mock_league(code: str, fixtures=EMPTY_FIXTURES, lineups=None, injuries=None, statistics=None):
     league_id = LEAGUE_IDS[code]
     responses.add(
         responses.GET, f"{AF_BASE}/fixtures",
@@ -63,6 +81,12 @@ def _mock_league(code: str, fixtures=EMPTY_FIXTURES, lineups=None, injuries=None
             match=[responses.matchers.query_param_matcher({"fixture": str(af_id)})],
             json=injuries or EMPTY_FIXTURES, status=200,
         )
+        if (af_fx["fixture"].get("status") or {}).get("short") in ("FT", "AET", "PEN"):
+            responses.add(
+                responses.GET, f"{AF_BASE}/fixtures/statistics",
+                match=[responses.matchers.query_param_matcher({"fixture": str(af_id)})],
+                json=statistics or EMPTY_FIXTURES, status=200,
+            )
 
 
 def _mock_all_leagues(active_code: str, **kwargs):
@@ -147,3 +171,75 @@ def test_store_is_idempotent_snapshot(db, tmp_path, monkeypatch):
 
     rows = db.query(Lineup).filter_by(fixture_id=fixture_id, player_name="Bukayo Saka").all()
     assert len(rows) == 1
+
+
+@responses.activate
+def test_fetch_validate_store_corner_statistics_for_finished_fixtures(db, tmp_path, monkeypatch):
+    """A finished fixture's /fixtures/statistics response must land on the matching Result row's
+    home_corners/away_corners, matched by team id (not list order)."""
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    fixture_id = _seed_fixture(db)
+    db.add(Result(fixture_id=fixture_id, home_score=2, away_score=1))
+    db.flush()
+    _mock_all_leagues("PL", fixtures=PL_FIXTURES_FINISHED, statistics=STATISTICS)
+
+    source = _fast_source()
+    raw = source.fetch(ttl_seconds=0, date="2026-12-20")
+    assert source.validate(raw) is True
+
+    n = source.store(db, raw)
+    db.commit()
+    assert n > 0
+
+    result = db.query(Result).filter_by(fixture_id=fixture_id).one()
+    assert result.home_corners == 7
+    assert result.away_corners == 3
+
+
+@responses.activate
+def test_corners_skipped_gracefully_when_no_result_row_exists_yet(db, tmp_path, monkeypatch):
+    """football_data.py hasn't ingested this match's score yet -- no Result row to attach corners
+    to. Must be skipped (0 rows), not crash, and retried on a later tick."""
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    fixture_id = _seed_fixture(db)
+    _mock_all_leagues("PL", fixtures=PL_FIXTURES_FINISHED, statistics=STATISTICS)
+
+    source = _fast_source()
+    raw = source.fetch(ttl_seconds=0, date="2026-12-20")
+    n = source.store(db, raw)
+    db.commit()
+
+    assert n == 0
+    assert db.query(Result).filter_by(fixture_id=fixture_id).count() == 0
+
+
+@responses.activate
+def test_corners_skipped_gracefully_when_a_team_has_no_corner_stat(db, tmp_path, monkeypatch):
+    """API-Football returns null/missing for a stat it didn't track -- must not write a partial
+    or zero-filled corner count."""
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    fixture_id = _seed_fixture(db)
+    db.add(Result(fixture_id=fixture_id, home_score=2, away_score=1))
+    db.flush()
+    incomplete_statistics = {
+        "response": [
+            {"team": {"id": 42}, "statistics": [{"type": "Corner Kicks", "value": 7}]},
+            {"team": {"id": 49}, "statistics": [{"type": "Shots on Goal", "value": 4}]},
+        ]
+    }
+    _mock_all_leagues("PL", fixtures=PL_FIXTURES_FINISHED, statistics=incomplete_statistics)
+
+    source = _fast_source()
+    raw = source.fetch(ttl_seconds=0, date="2026-12-20")
+    source.store(db, raw)
+    db.commit()
+
+    result = db.query(Result).filter_by(fixture_id=fixture_id).one()
+    assert result.home_corners is None
+    assert result.away_corners is None

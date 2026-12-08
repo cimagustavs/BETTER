@@ -12,11 +12,12 @@ be the Fixture's own `source_event_id` (the id space `Fixture`/`Result`/`feature
 throughout), not The Odds API's event id -- `ingestion/event_linking.py` bridges the two only when
 resolving a closing price.
 
-Only the "h2h" (1X2) market has ANY odds_history at all right now (`ingestion/odds_api.py` only
-ingests that market, per PLAN.md's bookmaker-price scope) -- CLV is therefore only ever computed
-for home_win/draw/away_win picks. Every other market still gets hit/miss + profit_units settled
-(the pick's own `book_price` is enough for that), just with `closing_price`/`clv` left None,
-exactly as `Settlement.clv`'s own docstring says: "None if no closing line captured."
+`ingestion/odds_api.py` ingests h2h, totals, and btts (added 2026-12-08, per your "every single
+bet analysed" request) -- CLV is computed for picks on any of those three groups. A pick on a
+market odds_history has no concept of at all (asian handicap/spreads, say -- see
+`ingestion/event_linking.odds_market_key`) still gets hit/miss + profit_units settled (the pick's
+own `book_price` is enough for that), just with `closing_price`/`clv` left None, exactly as
+`Settlement.clv`'s own docstring says: "None if no closing line captured."
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from db.models import Fixture, OddsHistory, Pick, Result, Settlement
-from ingestion.event_linking import find_event_id, h2h_outcome_name
+from ingestion.event_linking import find_event_id, odds_market_key, outcome_name
 from logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -55,11 +56,13 @@ def _market_hit(market: str, result: Result) -> bool | None:
 
 
 def _closing_price(db: Session, pick: Pick, fixture: Fixture) -> float | None:
-    """The same bookmaker's own last-observed h2h price for this pick's specific outcome, at or
-    before kickoff -- None if the market isn't h2h, the event never got linked, or no closing
-    observation was captured (e.g. ingestion started after this fixture's odds stopped moving)."""
-    outcome_name = h2h_outcome_name(pick.market, fixture.home_name, fixture.away_name)
-    if outcome_name is None:
+    """The same bookmaker's own last-observed price for this pick's specific outcome, at or
+    before kickoff -- None if the market isn't one odds_history tracks, the event never got
+    linked, or no closing observation was captured (e.g. ingestion started after this fixture's
+    odds stopped moving)."""
+    market_key = odds_market_key(pick.market)
+    resolved_outcome = outcome_name(pick.market, fixture.home_name, fixture.away_name)
+    if market_key is None or resolved_outcome is None:
         return None  # not a market odds_history tracks at all (see module docstring)
 
     event_id = find_event_id(db, pick.sport, fixture.home_name, fixture.away_name, fixture.kickoff_utc)
@@ -70,7 +73,7 @@ def _closing_price(db: Session, pick: Pick, fixture: Fixture) -> float | None:
         db.query(OddsHistory)
         .filter(
             OddsHistory.event_id == event_id, OddsHistory.bookmaker == pick.book_name,
-            OddsHistory.market == "h2h", OddsHistory.outcome == outcome_name,
+            OddsHistory.market == market_key, OddsHistory.outcome == resolved_outcome,
             OddsHistory.observed_at <= fixture.kickoff_utc,
         )
         .order_by(OddsHistory.observed_at.desc())

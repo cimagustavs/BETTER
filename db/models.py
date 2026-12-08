@@ -125,6 +125,12 @@ class Result(Base):
     away_score: Mapped[int] = mapped_column(Integer)
     settled_on_regular_time: Mapped[bool] = mapped_column(Boolean, default=True)  # ET/pens stripped for betting settlement
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Corner counts (added 2026-12-08, models/baselines/football_corners.py): nullable because
+    # every match ingested before ingestion/api_football.py started fetching fixture statistics
+    # has no corner data and never will -- there's nothing to backfill, same reason odds_history's
+    # CLV is only ever populated going forward, not retroactively (see PLAN.md).
+    home_corners: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    away_corners: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     fixture: Mapped["Fixture"] = relationship()
 

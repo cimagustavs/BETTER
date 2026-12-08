@@ -2,26 +2,32 @@
 rows. Scans upcoming fixtures whose kickoff has just crossed under an admin-tunable lead window
 (mirrors the old signal_bot.py's `SOCCER_LEAD_TIME_SECONDS` idea -- post once a match is close
 enough that the model's inputs and the market's price are both near-final, not days out), checks
-the model's strongest 1X2 outcome for a real edge via `models/ev.py`, sizes the stake via
+each candidate market's own probability for a real edge via `models/ev.py`, sizes the stake via
 `models/kelly.py`, and assigns a confidence tier from the model's own probability for that
 outcome -- the admin-tunable successor to signal_bot.py's hardcoded `PREMIUM_THRESHOLD`.
 
-Scope, honestly: only the three h2h outcomes (home_win/draw/away_win) ever get checked for a real
-price, same documented limitation `models/ev.py` and `scheduler/settlement.py` already carry --
-`ingestion/odds_api.py` only ever ingests the "h2h" market. `models/live.py`'s over/under and BTTS
-numbers are real, calibrated model output, but this job doesn't turn them into Picks: there is no
-real odds_history price to check them against yet, so a Pick on "over 2.5" would be a stake sized
-against a market nobody actually checked. Extending this once over/under odds are ingested is
-future work, not a bug in this pass.
+**Every market this job is willing to check a real price for, not just the winner** (changed
+2026-12-08, per your "every single bet analysed... not only under over or winner" request):
+h2h (home_win/draw/away_win), every over/under line `models/live.py` reports a number for, and
+BTTS. `_candidate_markets` builds one candidate per *independent* market -- the two sides of the
+same market (home_win vs. draw vs. away_win; over 2.5 vs. under 2.5; btts_yes vs. btts_no) are
+mutually exclusive descriptions of one bet, so only the stronger side of each is ever a candidate;
+different over/under LINES (1.5 vs. 2.5 vs. 3.5) are genuinely separate markets and can each
+independently clear the edge threshold. "If it is worth it" (your words) maps directly onto the
+existing `min_edge` check already used for h2h -- no new threshold concept, every candidate is
+gated the same way. Asian handicap/spreads are deliberately NOT candidates here: no model output
+for them exists yet (per your "both" answer: over/under + BTTS now, spreads as a separate, later
+build).
 
-One Pick per fixture, not one per market: a fixture that already has ANY Pick row (regardless of
-market) is skipped entirely on later ticks, so the job never second-guesses which outcome was
-"the" pick for a match it already priced. Respects `monitoring.drift.is_paused()`: when the drift
-monitor has auto-paused picks, this job generates nothing -- that is the whole point of the flag
-(monitoring/drift.py's own docstring says Phase 5's picks pipeline is what checks it).
+A fixture can now get more than one Pick per tick -- up to one per independent market above, never
+two Picks on opposite sides of the same market. `_already_priced` checks per (sport, event_id,
+market), not per-fixture, so an existing Pick on one market never blocks pricing a different one.
+Respects `monitoring.drift.is_paused()`: when the drift monitor has auto-paused picks, this job
+generates nothing -- that is the whole point of the flag (monitoring/drift.py's own docstring says
+Phase 5's picks pipeline is what checks it).
 
 `Pick`'s own uniqueness constraint on (sport, event_id, market) means re-running this job is
-always safe even if the per-fixture pre-check above somehow missed a race -- the insert would
+always safe even if the per-market pre-check above somehow missed a race -- the insert would
 simply fail instead of duplicating a price, though in this single-process scheduler the pre-check
 is what's actually relied on.
 """
@@ -59,12 +65,42 @@ def _assign_tier(db: Session, model_prob: float) -> str:
     return "free"
 
 
-def _best_h2h_market(prediction) -> tuple[str, float]:
-    """The single highest-probability 1X2 outcome -- the only candidate this job ever prices,
-    since a fixture gets at most one Pick (see module docstring)."""
+def _h2h_candidate(prediction) -> tuple[str, float]:
+    """The single highest-probability 1X2 outcome -- home_win/draw/away_win are mutually
+    exclusive descriptions of the same match result, so only the strongest is ever a candidate."""
     options = {"home_win": prediction.home_win, "draw": prediction.draw, "away_win": prediction.away_win}
     market = max(options, key=options.get)
     return market, options[market]
+
+
+def _btts_candidate(prediction) -> tuple[str, float]:
+    """Best of "both teams score" vs. "at least one doesn't" -- the two outcomes of one market,
+    same reasoning as `_h2h_candidate`."""
+    if prediction.btts_yes >= 0.5:
+        return "btts_yes", prediction.btts_yes
+    return "btts_no", 1.0 - prediction.btts_yes
+
+
+def _totals_candidates(prediction) -> list[tuple[str, float]]:
+    """One candidate per over/under LINE `models/live.py` has a number for -- over and under at
+    the SAME line are the two outcomes of one market (only the stronger side is a candidate), but
+    different lines (1.5 vs. 2.5 vs. 3.5) are genuinely separate markets and each gets its own
+    independent shot at clearing the edge threshold."""
+    candidates = []
+    for line, sides in prediction.over_under.items():
+        over_prob, under_prob = sides["over"], sides["under"]
+        if over_prob >= under_prob:
+            candidates.append((f"over_{line:g}", over_prob))
+        else:
+            candidates.append((f"under_{line:g}", under_prob))
+    return candidates
+
+
+def _candidate_markets(prediction) -> list[tuple[str, float]]:
+    """Every market this job is willing to check a real price for this tick -- one candidate per
+    independent market, never both sides of the same one (see module docstring and each helper
+    above)."""
+    return [_h2h_candidate(prediction), _btts_candidate(prediction), *_totals_candidates(prediction)]
 
 
 def _upcoming_fixtures(db: Session, sport: str, competition_code: str, lead_window_hours: float) -> list[Fixture]:
@@ -81,8 +117,12 @@ def _upcoming_fixtures(db: Session, sport: str, competition_code: str, lead_wind
     )
 
 
-def _already_priced(db: Session, sport: str, event_id: str) -> bool:
-    return db.query(Pick.id).filter(Pick.sport == sport, Pick.event_id == event_id).first() is not None
+def _already_priced(db: Session, sport: str, event_id: str, market: str) -> bool:
+    return (
+        db.query(Pick.id)
+        .filter(Pick.sport == sport, Pick.event_id == event_id, Pick.market == market)
+        .first() is not None
+    )
 
 
 def generate_picks_for_upcoming(
@@ -100,41 +140,42 @@ def generate_picks_for_upcoming(
     kelly_fraction = get_float(db, "kelly_fraction", DEFAULT_KELLY_FRACTION)
     kelly_cap = get_float(db, "kelly_cap", DEFAULT_KELLY_CAP)
 
+    poisson_champion = registry.get_champion(db, sport, "poisson_elo_form")
+
     created: list[Pick] = []
     for fixture in _upcoming_fixtures(db, sport, competition_code, lead_window_hours):
-        if _already_priced(db, sport, fixture.source_event_id):
-            continue
-
         prediction = predict_live_match(db, competition_code, fixture.home_name, fixture.away_name)
         if prediction is None:
             continue
 
-        market, model_prob = _best_h2h_market(prediction)
-        edge_result = check_edge(
-            db, sport, fixture.home_name, fixture.away_name, fixture.kickoff_utc, market, model_prob,
-        )
-        if edge_result is None or edge_result.edge < min_edge:
-            continue
+        for market, model_prob in _candidate_markets(prediction):
+            if _already_priced(db, sport, fixture.source_event_id, market):
+                continue
 
-        poisson_champion = registry.get_champion(db, sport, "poisson_elo_form")
-        stake = stake_fraction(model_prob, edge_result.book_price, fraction=kelly_fraction, cap=kelly_cap)
-        tier = _assign_tier(db, model_prob)
+            edge_result = check_edge(
+                db, sport, fixture.home_name, fixture.away_name, fixture.kickoff_utc, market, model_prob,
+            )
+            if edge_result is None or edge_result.edge < min_edge:
+                continue
 
-        pick = Pick(
-            sport=sport, event_id=fixture.source_event_id, market=market,
-            model_id=poisson_champion.id if poisson_champion else None, model_prob=model_prob,
-            book_price=edge_result.book_price, book_name=edge_result.book_name,
-            edge=edge_result.edge, kelly_stake=stake, tier=tier,
-        )
-        db.add(pick)
-        created.append(pick)
-        logger.info(
-            "pick generated",
-            extra={"fields": {
-                "event_id": fixture.source_event_id, "market": market, "model_prob": model_prob,
-                "edge": edge_result.edge, "tier": tier, "kelly_stake": stake,
-            }},
-        )
+            stake = stake_fraction(model_prob, edge_result.book_price, fraction=kelly_fraction, cap=kelly_cap)
+            tier = _assign_tier(db, model_prob)
+
+            pick = Pick(
+                sport=sport, event_id=fixture.source_event_id, market=market,
+                model_id=poisson_champion.id if poisson_champion else None, model_prob=model_prob,
+                book_price=edge_result.book_price, book_name=edge_result.book_name,
+                edge=edge_result.edge, kelly_stake=stake, tier=tier,
+            )
+            db.add(pick)
+            created.append(pick)
+            logger.info(
+                "pick generated",
+                extra={"fields": {
+                    "event_id": fixture.source_event_id, "market": market, "model_prob": model_prob,
+                    "edge": edge_result.edge, "tier": tier, "kelly_stake": stake,
+                }},
+            )
 
     db.commit()
     return created

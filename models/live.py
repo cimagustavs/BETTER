@@ -28,7 +28,7 @@ from db.models import Sport
 from features import football as football_features
 from features.pointintime import load_finished_matches
 from models import registry
-from models.baselines import football_logreg, football_poisson_elo
+from models.baselines import football_corners, football_logreg, football_poisson_elo
 from models.combined import combine_1x2
 
 SPORT = Sport.FOOTBALL.value
@@ -47,6 +47,10 @@ class LivePrediction:
     over_under: dict[float, dict[str, float]]  # from poisson_elo alone -- see module docstring
     btts_yes: float                            # from poisson_elo alone
     top_scorelines: list[tuple[tuple[int, int], float]]  # from poisson_elo alone
+    # Added 2026-12-08, display-only (never priced -- see models/baselines/football_corners.py's
+    # own docstring): None until enough matches with REAL corner counts have been ingested, which
+    # is most of the time right now since this can only ever populate going forward.
+    corners_over_under: dict[float, dict[str, float]] | None = None
 
 
 def predict_live_match(
@@ -94,6 +98,12 @@ def predict_live_match(
 
     home_win, draw, away_win = combine_1x2(*predictions_1x2)
 
+    corner_stats = football_corners.build_corner_stats(matches)
+    corners_prediction = (
+        football_corners.match_corners(corner_stats, home_team, away_team, min_games=min_games)
+        if corner_stats is not None else None
+    )
+
     return LivePrediction(
         home_team=home_team, away_team=away_team,
         home_win=home_win, draw=draw, away_win=away_win,
@@ -101,4 +111,5 @@ def predict_live_match(
         over_under=poisson_pred["over_under"],
         btts_yes=poisson_pred["btts_yes"],
         top_scorelines=poisson_pred["top_scorelines"],
+        corners_over_under=corners_prediction["over_under"] if corners_prediction else None,
     )

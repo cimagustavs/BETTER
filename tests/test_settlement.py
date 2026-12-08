@@ -89,6 +89,29 @@ def test_clv_is_computed_when_a_closing_price_was_captured(db):
     assert settlement.clv == (1 / 1.8) - (1 / 2.0)
 
 
+def test_clv_is_computed_for_a_totals_pick_when_a_closing_price_was_captured(db):
+    _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea", home_score=2, away_score=1)
+    pick = _pick(db, event_id="fd-1", market="over_2.5", book_price=2.0, book_name="pinnacle")
+    db.add_all([
+        # h2h rows are still needed too -- find_event_id only ever links on the h2h market
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Arsenal", price=1.8, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Draw", price=3.5, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="h2h",
+                    outcome="Chelsea", price=4.0, observed_at=KICKOFF - timedelta(hours=1)),
+        OddsHistory(sport=SPORT, event_id="evt-1", bookmaker="pinnacle", market="totals",
+                    outcome="Over 2.5", price=1.9, observed_at=KICKOFF - timedelta(hours=1)),
+    ])
+    db.flush()
+
+    settle_pending_picks(db)
+
+    settlement = db.query(Settlement).filter(Settlement.pick_id == pick.id).one()
+    assert settlement.closing_price == 1.9
+    assert settlement.clv == (1 / 1.9) - (1 / 2.0)
+
+
 def test_clv_is_none_when_no_closing_price_was_captured(db):
     _fixture(db, home_score=2, away_score=1)
     pick = _pick(db, market="home_win", book_price=2.0)

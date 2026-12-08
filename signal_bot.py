@@ -395,12 +395,13 @@ def run_daily_specials():
         post_to_discord(DAILY_LOCK_WEBHOOK, embed=embed)
 
     # GOLD: parlay of the top legs (combined odds = product of fair odds).
+    parlay_legs = []
     if PARLAY_WEBHOOK and len(upcoming) >= 2:
-        legs = upcoming[:3]
+        parlay_legs = upcoming[:3]
         combined_odds = 1.0
         combined_prob = 1.0
         leg_lines = []
-        for m in legs:
+        for m in parlay_legs:
             combined_odds *= m["tip_odds"]
             combined_prob *= m["tip_prob"]
             leg_lines.append(f"• **{m['home']} vs {m['away']}** — {m['tip_label']} `@{m['tip_odds']:.2f}`")
@@ -413,18 +414,24 @@ def run_daily_specials():
             "footer": {"text": "Parlays are high-variance by design — stake small. Statistical estimate, not a guaranteed outcome."},
         })
 
-    # GOLD: low-variance bankroll-builder — the day's safest higher-probability singles.
+    # GOLD: low-variance bankroll-builder -- the day's safest higher-probability singles, EXCLUDING
+    # whatever just went into the Parlay above (added 2026-12-08, per your bug report: these two
+    # specials were both drawn from the same top-of-list `upcoming`, so Bankroll Builder's top-4
+    # was mostly a repeat of the Parlay's top-3 legs; this keeps the two disjoint, same list, no
+    # more match_id's into either).
     if BANKROLL_WEBHOOK:
-        safe = upcoming[:4]
-        lines = [f"• **{m['home']} vs {m['away']}** — {m['tip_label']} `@{m['tip_odds']:.2f}`  ({m['tip_prob']*100:.0f}%)"
-                 for m in safe]
-        post_to_discord(BANKROLL_WEBHOOK, embed={
-            "title": "🏦 Bankroll Builder — Today's Safest Singles",
-            "color": 0x2ECC71,
-            "description": "\n".join(lines) +
-                           "\n\n_Higher-probability, lower-variance singles for steady growth. Flat stakes recommended._",
-            "footer": {"text": "Statistical estimate, not a guaranteed outcome — bet responsibly."},
-        })
+        parlayed_ids = {m["match_id"] for m in parlay_legs}
+        safe = [m for m in upcoming if m["match_id"] not in parlayed_ids][:4]
+        if safe:
+            lines = [f"• **{m['home']} vs {m['away']}** — {m['tip_label']} `@{m['tip_odds']:.2f}`  ({m['tip_prob']*100:.0f}%)"
+                     for m in safe]
+            post_to_discord(BANKROLL_WEBHOOK, embed={
+                "title": "🏦 Bankroll Builder — Today's Safest Singles",
+                "color": 0x2ECC71,
+                "description": "\n".join(lines) +
+                               "\n\n_Higher-probability, lower-variance singles for steady growth. Flat stakes recommended._",
+                "footer": {"text": "Statistical estimate, not a guaranteed outcome — bet responsibly."},
+            })
 
     update_win_rate_board()  # refresh the daily standings too
 

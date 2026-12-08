@@ -71,6 +71,26 @@ def _generous_odds(db, home: str, away: str, price: float = 100.0):
     db.flush()
 
 
+def _generous_btts_odds(db, price: float = 100.0):
+    now = datetime.now(timezone.utc)
+    for outcome in ("Yes", "No"):
+        db.add(OddsHistory(
+            sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle", market="btts",
+            outcome=outcome, price=price, observed_at=now,
+        ))
+    db.flush()
+
+
+def _generous_totals_odds(db, line: float = 2.5, price: float = 100.0):
+    now = datetime.now(timezone.utc)
+    for outcome in (f"Over {line:g}", f"Under {line:g}"):
+        db.add(OddsHistory(
+            sport=SPORT, event_id="odds-evt-1", bookmaker="pinnacle", market="totals",
+            outcome=outcome, price=price, observed_at=now,
+        ))
+    db.flush()
+
+
 def test_generates_a_pick_when_a_real_edge_clears_the_threshold(db):
     history = _gen_history()
     _insert_history(db, history)
@@ -129,22 +149,70 @@ def test_skips_when_edge_is_below_the_admin_configured_minimum(db):
     assert db.query(Pick).count() == 0
 
 
-def test_skips_a_fixture_that_already_has_any_pick(db):
+def test_an_existing_pick_on_one_market_does_not_block_pricing_a_different_market(db):
     history = _gen_history()
     _insert_history(db, history)
     _promote_poisson_champion(db)
     _upcoming_fixture(db)
-    _generous_odds(db, "Alpha", "Bravo")
+    _generous_odds(db, "Alpha", "Bravo")  # h2h only -- no real btts/totals price exists
     db.add(Pick(
-        sport=SPORT, event_id="upcoming-1", market="draw", model_prob=0.3,
+        sport=SPORT, event_id="upcoming-1", market="btts_yes", model_prob=0.3,
+        book_price=1.5, book_name="pinnacle", edge=0.0, kelly_stake=0.0, tier="free",
+    ))
+    db.flush()
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    # the pre-existing btts_yes pick doesn't stop the h2h market from still getting priced
+    assert len(created) == 1
+    assert created[0].market in ("home_win", "draw", "away_win")
+    assert db.query(Pick).count() == 2
+
+
+def test_an_existing_pick_on_the_same_market_blocks_only_that_market(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+
+    stats = football_features.build_team_stats(history)
+    expected = football_poisson_elo.match_probabilities(stats, "Alpha", "Bravo", calibration_alpha=0.3)
+    options = {"home_win": expected["home_win"], "draw": expected["draw"], "away_win": expected["away_win"]}
+    expected_market = max(options, key=options.get)
+    db.add(Pick(
+        sport=SPORT, event_id="upcoming-1", market=expected_market, model_prob=0.3,
         book_price=3.0, book_name="pinnacle", edge=0.0, kelly_stake=0.0, tier="free",
     ))
     db.flush()
 
     created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
 
+    # no other market has a real price seeded, so nothing else gets priced either
     assert created == []
     assert db.query(Pick).count() == 1  # still just the pre-existing one
+
+
+def test_generates_independent_picks_for_h2h_totals_and_btts_when_all_clear_edge(db):
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3)
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+    _generous_btts_odds(db)
+    for line in (1.5, 2.5, 3.5):
+        _generous_totals_odds(db, line=line)
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    # one h2h pick + one btts pick + one pick per over/under line -- every market independently
+    # cleared min_edge thanks to the absurdly long (100.0) prices _generous_* seeds.
+    assert len(created) == 5
+    markets = [pick.market for pick in created]
+    assert len(set(markets)) == 5  # Pick's own (sport, event_id, market) uniqueness holds
+    assert sum(m in ("home_win", "draw", "away_win") for m in markets) == 1
+    assert sum(m in ("btts_yes", "btts_no") for m in markets) == 1
+    assert sum(m.startswith("over_") or m.startswith("under_") for m in markets) == 3
 
 
 def test_respects_the_drift_monitors_pause_flag(db):

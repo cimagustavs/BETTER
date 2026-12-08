@@ -5,6 +5,13 @@ The Odds API itself used ("Draw" plus each team's own name as it spells it). Mat
 normalization + alias, the same discipline team-name matching uses anywhere else in this project
 -- a name that doesn't resolve is reported (None), never guessed.
 
+Linking itself (`find_event_id`) only ever looks at "h2h" rows: it's the one market whose
+outcomes carry team names at all, so it's the only one that can identify WHICH odds-api event a
+fixture matches. Once an event_id is known, `outcome_name`/`odds_market_key` below resolve a
+specific Pick market (including totals/btts, added 2026-12-08 per your "every single bet
+analysed" request) to the right odds_history row -- shared by `models/ev.py` (current best price)
+and `scheduler/settlement.py` (closing price) so the two never drift apart on vocabulary.
+
 This exists for Phase 4's settlement/CLV capture (scheduler/settlement.py): a Pick is created
 against a Fixture, but its closing price lives in odds_history keyed by the Odds-API's own id.
 """
@@ -49,12 +56,45 @@ def _resolve(name: str, normalized_candidates: dict[str, str]) -> str | None:
     return None
 
 
-def h2h_outcome_name(market: str, home_name: str, away_name: str) -> str | None:
-    """The odds_history outcome label for a 1X2 pick market -- None for any other market, since
-    `ingestion/odds_api.py` only ever ingests the "h2h" market (see its own docstring). Shared by
+def odds_market_key(pick_market: str) -> str | None:
+    """Which `OddsHistory.market` group a Pick's specific market lives under -- "h2h" for the
+    three 1X2 outcomes, "totals" for any over/under line, "btts" for both-teams-to-score. None for
+    a market odds_history has no concept of at all (e.g. asian handicap/spreads -- not ingested,
+    deliberately out of scope for this pass per your "both" answer: over/under + BTTS now, spreads
+    as a separate later build)."""
+    if pick_market in ("home_win", "draw", "away_win"):
+        return "h2h"
+    if pick_market in ("btts_yes", "btts_no"):
+        return "btts"
+    if pick_market.startswith("over_") or pick_market.startswith("under_"):
+        return "totals"
+    return None
+
+
+def outcome_name(pick_market: str, home_name: str, away_name: str) -> str | None:
+    """The odds_history outcome label for a Pick's specific market -- None for a market
+    odds_history has no concept of at all (see `odds_market_key`). Shared by
     scheduler/settlement.py (closing price) and models/ev.py (current best price) so the two never
-    drift apart on what "home_win" etc. means in odds_history's own vocabulary."""
-    return {"home_win": home_name, "draw": "Draw", "away_win": away_name}.get(market)
+    drift apart on vocabulary.
+
+    "totals" lines are stored as "Over 2.5"/"Under 2.5" (`ingestion/odds_api.py` builds this from
+    The Odds API's own "name" + "point" fields, same `:g` formatting used here so "over_2.5"'s line
+    round-trips to the exact string stored); "btts" as plain "Yes"/"No"."""
+    h2h = {"home_win": home_name, "draw": "Draw", "away_win": away_name}
+    if pick_market in h2h:
+        return h2h[pick_market]
+    if pick_market == "btts_yes":
+        return "Yes"
+    if pick_market == "btts_no":
+        return "No"
+    if pick_market.startswith("over_") or pick_market.startswith("under_"):
+        side, _, line = pick_market.partition("_")
+        try:
+            line_value = float(line)
+        except ValueError:
+            return None
+        return f"{side.capitalize()} {line_value:g}"
+    return None
 
 
 def find_event_id(
