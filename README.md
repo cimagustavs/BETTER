@@ -138,6 +138,13 @@ correction) that returns `None` -- and is expected to, for a long while -- until
 with real corner data accumulate; no backtest exists yet since there's no historical corner data
 to walk forward over. 201 tests passing (up from 191), 0 regressions.
 
+**Community autorole (added 2026-12-08, per your request):** set `COMMUNITY_ROLE_ID` and every new
+(non-bot) member gets that role immediately on join -- unconditionally, independent of
+`INVITE_REWARD_ROLE_ID`'s invite-based reward logic. Wired into both `invite_tracker.py` (what
+`signal_bot.py` actually runs today) and `bot/client.py` (the new, not-yet-cut-over pipeline), so
+it's live right away rather than waiting on that cutover. Left unset, no autorole is granted. 204
+tests passing (up from 201), 0 regressions.
+
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
 payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`

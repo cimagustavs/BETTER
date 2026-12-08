@@ -154,3 +154,86 @@ def test_build_bot_constructs_without_connecting():
     bot = build_bot()
     assert bot.intents.guilds is True
     assert bot.intents.members is True
+
+
+class _FakeRole:
+    def __init__(self, role_id):
+        self.id = role_id
+        self.name = f"role-{role_id}"
+
+
+class _FakeGuild:
+    def __init__(self, guild_id, roles_by_id=None):
+        self.id = guild_id
+        self._roles_by_id = roles_by_id or {}
+
+    def get_role(self, role_id):
+        return self._roles_by_id.get(role_id)
+
+    async def invites(self):
+        return []  # no invites configured -- on_member_join's invite-attribution bails out early
+
+    def get_channel(self, channel_id):
+        return None
+
+
+class _FakeMember:
+    def __init__(self, guild, is_bot=False):
+        self.guild = guild
+        self.bot = is_bot
+        self.roles = []
+        self.added = []
+
+    async def add_roles(self, role, reason=None):
+        self.added.append((role.id, reason))
+        self.roles.append(role)
+
+
+async def _dispatch_member_join(bot, member):
+    """discord.py's `Bot.dispatch` schedules the registered listener as a task on `bot.loop`,
+    which only exists once async setup has run -- not a plain function call, so every test that
+    exercises an `on_member_join`/`on_member_remove` closure needs this same little dance."""
+    await bot._async_setup_hook()
+    bot.invite_cache = {}
+    bot.invite_state = {"counts": {}, "invitees": {}}
+    bot.dispatch("member_join", member)
+    await asyncio.sleep(0.05)
+
+
+def test_on_member_join_grants_the_community_autorole(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.COMMUNITY_ROLE_ID", 42)
+    monkeypatch.setattr("bot.client.INVITE_REWARD_ROLE_ID", None)
+    bot = build_bot()
+    guild = _FakeGuild(1, roles_by_id={42: _FakeRole(42)})
+    member = _FakeMember(guild)
+
+    asyncio.run(_dispatch_member_join(bot, member))
+
+    assert member.added == [(42, "Community autorole on join")]
+
+
+def test_on_member_join_is_a_noop_without_a_configured_community_role(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.COMMUNITY_ROLE_ID", None)
+    monkeypatch.setattr("bot.client.INVITE_REWARD_ROLE_ID", None)
+    bot = build_bot()
+    guild = _FakeGuild(1)
+    member = _FakeMember(guild)
+
+    asyncio.run(_dispatch_member_join(bot, member))
+
+    assert member.added == []
+
+
+def test_on_member_join_skips_bots_entirely_no_autorole_granted(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.COMMUNITY_ROLE_ID", 42)
+    monkeypatch.setattr("bot.client.INVITE_REWARD_ROLE_ID", None)
+    bot = build_bot()
+    guild = _FakeGuild(1, roles_by_id={42: _FakeRole(42)})
+    member = _FakeMember(guild, is_bot=True)
+
+    asyncio.run(_dispatch_member_join(bot, member))
+
+    assert member.added == []

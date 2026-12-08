@@ -43,6 +43,10 @@ logger = get_logger(__name__)
 
 GUILD_ID = int(os.environ["GUILD_ID"]) if os.environ.get("GUILD_ID") else None
 INVITE_REWARD_ROLE_ID = int(os.environ["INVITE_REWARD_ROLE_ID"]) if os.environ.get("INVITE_REWARD_ROLE_ID") else None
+# Community autorole (added 2026-12-08, per your request, mirrored from invite_tracker.py so the
+# new pipeline keeps the same behavior once it's cut over): granted to every new (non-bot) member
+# on join, unconditionally -- independent of invite attribution/reward below. Optional.
+COMMUNITY_ROLE_ID = int(os.environ["COMMUNITY_ROLE_ID"]) if os.environ.get("COMMUNITY_ROLE_ID") else None
 INVITE_THRESHOLD = int(os.environ.get("INVITE_THRESHOLD", str(DEFAULT_INVITE_THRESHOLD)))
 INVITE_ANNOUNCE_CHANNEL_ID = os.environ.get("INVITE_ANNOUNCE_CHANNEL_ID")
 STATE_DIR = os.environ.get("STATE_DIR", "/data")
@@ -212,6 +216,17 @@ def build_bot() -> commands.Bot:
     async def on_member_join(member):
         if GUILD_ID is None or member.guild.id != GUILD_ID or member.bot:
             return
+
+        # Community autorole: every new member gets this immediately, whether or not their join
+        # can be attributed to an inviter below.
+        if COMMUNITY_ROLE_ID:
+            community_role = member.guild.get_role(COMMUNITY_ROLE_ID)
+            if community_role:
+                try:
+                    await member.add_roles(community_role, reason="Community autorole on join")
+                except discord.Forbidden:
+                    logger.warning("missing permission/role hierarchy to assign community autorole", extra={"fields": {}})
+
         try:
             current = await member.guild.invites()
         except discord.Forbidden:
