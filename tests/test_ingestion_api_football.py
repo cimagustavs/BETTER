@@ -35,8 +35,14 @@ PL_FIXTURES_FINISHED = {
 
 STATISTICS = {
     "response": [
-        {"team": {"id": 42}, "statistics": [{"type": "Shots on Goal", "value": 5}, {"type": "Corner Kicks", "value": 7}]},
-        {"team": {"id": 49}, "statistics": [{"type": "Corner Kicks", "value": 3}]},
+        {"team": {"id": 42}, "statistics": [
+            {"type": "Shots on Goal", "value": 5}, {"type": "Corner Kicks", "value": 7},
+            {"type": "Yellow Cards", "value": 2}, {"type": "Red Cards", "value": 0},
+        ]},
+        {"team": {"id": 49}, "statistics": [
+            {"type": "Corner Kicks", "value": 3},
+            {"type": "Yellow Cards", "value": 3}, {"type": "Red Cards", "value": 1},
+        ]},
     ]
 }
 
@@ -176,7 +182,8 @@ def test_store_is_idempotent_snapshot(db, tmp_path, monkeypatch):
 @responses.activate
 def test_fetch_validate_store_corner_statistics_for_finished_fixtures(db, tmp_path, monkeypatch):
     """A finished fixture's /fixtures/statistics response must land on the matching Result row's
-    home_corners/away_corners, matched by team id (not list order)."""
+    home_corners/away_corners AND home_cards/away_cards (yellow + red summed per team), matched
+    by team id (not list order)."""
     import ingestion.base as base_mod
     monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
 
@@ -196,6 +203,8 @@ def test_fetch_validate_store_corner_statistics_for_finished_fixtures(db, tmp_pa
     result = db.query(Result).filter_by(fixture_id=fixture_id).one()
     assert result.home_corners == 7
     assert result.away_corners == 3
+    assert result.home_cards == 2  # 2 yellow + 0 red
+    assert result.away_cards == 4  # 3 yellow + 1 red
 
 
 @responses.activate
@@ -243,3 +252,49 @@ def test_corners_skipped_gracefully_when_a_team_has_no_corner_stat(db, tmp_path,
     result = db.query(Result).filter_by(fixture_id=fixture_id).one()
     assert result.home_corners is None
     assert result.away_corners is None
+
+
+@responses.activate
+def test_cards_skipped_gracefully_when_a_team_is_missing_red_cards(db, tmp_path, monkeypatch):
+    """A missing "Red Cards" entry (the common case -- most matches have zero red cards) is
+    treated the same as untracked data, not assumed to be zero -- see _store_cards's own
+    docstring for why that's the deliberate, documented tradeoff."""
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    fixture_id = _seed_fixture(db)
+    db.add(Result(fixture_id=fixture_id, home_score=2, away_score=1))
+    db.flush()
+    incomplete_statistics = {
+        "response": [
+            {"team": {"id": 42}, "statistics": [{"type": "Yellow Cards", "value": 2}]},  # no Red Cards entry
+            {"team": {"id": 49}, "statistics": [{"type": "Yellow Cards", "value": 1}, {"type": "Red Cards", "value": 0}]},
+        ]
+    }
+    _mock_all_leagues("PL", fixtures=PL_FIXTURES_FINISHED, statistics=incomplete_statistics)
+
+    source = _fast_source()
+    raw = source.fetch(ttl_seconds=0, date="2026-12-20")
+    source.store(db, raw)
+    db.commit()
+
+    result = db.query(Result).filter_by(fixture_id=fixture_id).one()
+    assert result.home_cards is None
+    assert result.away_cards is None
+
+
+@responses.activate
+def test_cards_skipped_gracefully_when_no_result_row_exists_yet(db, tmp_path, monkeypatch):
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    fixture_id = _seed_fixture(db)
+    _mock_all_leagues("PL", fixtures=PL_FIXTURES_FINISHED, statistics=STATISTICS)
+
+    source = _fast_source()
+    raw = source.fetch(ttl_seconds=0, date="2026-12-20")
+    n = source.store(db, raw)
+    db.commit()
+
+    assert n == 0
+    assert db.query(Result).filter_by(fixture_id=fixture_id).count() == 0

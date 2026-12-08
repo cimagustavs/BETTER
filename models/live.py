@@ -7,6 +7,9 @@ Only 1X2 is ever combined across models: `football_poisson_elo.match_probabiliti
 baseline with over/under, BTTS, Asian handicap, and scorelines at all (`football_logreg` only ever
 produced 1X2, see its own module docstring) -- so those extra markets are reported honestly as
 "from the poisson_elo model alone," never silently presented as if two models agreed on them.
+Corners and cards (`football_corners`/`football_cards`) are separate, standalone Poisson models,
+not part of poisson_elo at all -- see their own module docstrings for why neither gets Elo/form
+blending.
 
 Both models are read as whatever is currently CHAMPION in the registry (models/registry.py), with
 their FROZEN promoted parameters -- never a fresh fit here, for the same reason
@@ -28,7 +31,7 @@ from db.models import Sport
 from features import football as football_features
 from features.pointintime import load_finished_matches
 from models import registry
-from models.baselines import football_corners, football_logreg, football_poisson_elo
+from models.baselines import football_cards, football_corners, football_logreg, football_poisson_elo
 from models.combined import combine_1x2
 
 SPORT = Sport.FOOTBALL.value
@@ -53,10 +56,14 @@ class LivePrediction:
     # why only half-goal ones. Never None: it's derived from the same scoreline grid as
     # over_under, which the poisson_elo champion always produces.
     handicap: dict[float, dict[str, float]]
-    # Added 2026-12-08, display-only (never priced -- see models/baselines/football_corners.py's
-    # own docstring): None until enough matches with REAL corner counts have been ingested, which
-    # is most of the time right now since this can only ever populate going forward.
+    # Added 2026-12-08, now priced for real (ingestion/odds_api.py's OddsApiEventMarketsSource --
+    # see models/baselines/football_corners.py's own docstring for the same-day correction): None
+    # until enough matches with REAL corner counts have been ingested, which is most of the time
+    # right now since this can only ever populate going forward.
     corners_over_under: dict[float, dict[str, float]] | None = None
+    # Added 2026-12-08, same shape and same real-data gap as corners_over_under, for total cards
+    # (models/baselines/football_cards.py) -- also priced for real from the start.
+    cards_over_under: dict[float, dict[str, float]] | None = None
 
 
 def predict_live_match(
@@ -110,6 +117,12 @@ def predict_live_match(
         if corner_stats is not None else None
     )
 
+    card_stats = football_cards.build_card_stats(matches)
+    cards_prediction = (
+        football_cards.match_cards(card_stats, home_team, away_team, min_games=min_games)
+        if card_stats is not None else None
+    )
+
     return LivePrediction(
         home_team=home_team, away_team=away_team,
         home_win=home_win, draw=draw, away_win=away_win,
@@ -118,5 +131,6 @@ def predict_live_match(
         btts_yes=poisson_pred["btts_yes"],
         top_scorelines=poisson_pred["top_scorelines"],
         handicap=poisson_pred["handicap"],
+        cards_over_under=cards_prediction["over_under"] if cards_prediction else None,
         corners_over_under=corners_prediction["over_under"] if corners_prediction else None,
     )

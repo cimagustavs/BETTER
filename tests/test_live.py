@@ -34,6 +34,7 @@ def _insert(db, matches: list[MatchRecord], competition_code: str = COMP) -> Non
         db.add(Result(
             fixture_id=fixture.id, home_score=m.home_goals, away_score=m.away_goals,
             home_corners=m.home_corners, away_corners=m.away_corners,
+            home_cards=m.home_cards, away_cards=m.away_cards,
         ))
     db.flush()
 
@@ -48,6 +49,21 @@ def _gen_matches_with_corners(n: int, start=datetime(2024, 1, 1, tzinfo=timezone
         matches.append(MatchRecord(
             date=date, home=home, away=away, home_goals=hg, away_goals=ag,
             home_corners=hc, away_corners=ac,
+        ))
+        date += timedelta(days=3)
+    return matches
+
+
+def _gen_matches_with_cards(n: int, start=datetime(2024, 1, 1, tzinfo=timezone.utc)) -> list[MatchRecord]:
+    matches = []
+    date = start
+    for i in range(n):
+        home, away = TEAMS[i % 4], TEAMS[(i + 1) % 4]
+        hg, ag = (i * 7) % 4, (i * 3 + 1) % 4
+        hc, ac = (i * 3) % 4 + 1, (i * 2) % 3 + 1
+        matches.append(MatchRecord(
+            date=date, home=home, away=away, home_goals=hg, away_goals=ag,
+            home_cards=hc, away_cards=ac,
         ))
         date += timedelta(days=3)
     return matches
@@ -107,6 +123,7 @@ def test_poisson_only_prediction_when_no_logreg_champion_exists(db):
     for sides in pred.handicap.values():
         assert abs(sides["home"] + sides["away"] - 1.0) < 1e-9
     assert pred.corners_over_under is None  # no real corner data ingested for any of these matches
+    assert pred.cards_over_under is None  # no real card data ingested for any of these matches
 
 
 def test_combines_poisson_and_logreg_when_both_have_champions(db, tmp_path):
@@ -183,4 +200,18 @@ def test_corners_over_under_is_populated_once_real_corner_data_exists(db):
     assert pred.corners_over_under is not None
     assert set(pred.corners_over_under) == {8.5, 9.5, 10.5, 11.5}
     for sides in pred.corners_over_under.values():
+        assert abs(sides["over"] + sides["under"] - 1.0) < 1e-9
+
+
+def test_cards_over_under_is_populated_once_real_card_data_exists(db):
+    matches = _gen_matches_with_cards(60)
+    _insert(db, matches)
+    _promote_poisson_champion(db, alpha=0.3)
+
+    pred = predict_live_match(db, COMP, "Alpha", "Bravo", as_of=AS_OF)
+
+    assert pred is not None
+    assert pred.cards_over_under is not None
+    assert set(pred.cards_over_under) == {2.5, 3.5, 4.5, 5.5}
+    for sides in pred.cards_over_under.values():
         assert abs(sides["over"] + sides["under"] - 1.0) < 1e-9

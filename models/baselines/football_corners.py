@@ -1,10 +1,16 @@
-"""Corners-count baseline -- added 2026-12-08, per your "model only, no real price" answer for
-corners. An independent-Poisson model over each side's own corner count, same shape as
-`football_poisson_elo.py`'s goals grid (`poisson_pmf`, reused directly from there) but
-deliberately simpler: no Dixon-Coles low-score correction (that correction exists specifically
-for football's goal distribution being lumpy at 0/1 -- there's no literature basis for assuming
-the same lumpiness in corner counts, which run far higher) and no Elo/form blending (no
-established "corners Elo" concept anywhere else in this project).
+"""Corners-count baseline -- added 2026-12-08, originally per your "model only, no real price"
+answer for corners (**correction, same day**: that answer was based on a check of
+the-odds-api.com's own docs that actually failed with a DNS error before the host was added to
+this session's network allowlist, and got misread as "no corners market" instead of "couldn't
+check" -- a fresh fetch, now that the host resolves, shows The Odds API lists
+`alternate_totals_corners` under "Other soccer betting markets." `ingestion/odds_api.py`'s new
+`OddsApiEventMarketsSource` fetches it for real pricing now -- see PLAN.md). An independent-
+Poisson model over each side's own corner count, same shape as `football_poisson_elo.py`'s goals
+grid (`poisson_pmf`, reused directly from there) but deliberately simpler: no Dixon-Coles
+low-score correction (that correction exists specifically for football's goal distribution being
+lumpy at 0/1 -- there's no literature basis for assuming the same lumpiness in corner counts,
+which run far higher) and no Elo/form blending (no established "corners Elo" concept anywhere
+else in this project).
 
 **No real backtest is possible yet, and that's by construction, not an oversight.**
 `Result.home_corners`/`away_corners` are nullable columns added alongside this module
@@ -16,11 +22,9 @@ filters those matches out, so it returns None until enough NEW matches, ingested
 shipped, have real counts. Once that happens, this should go through the same honest
 walk-forward backtest (`backtest/walkforward.py`) every other baseline did before being trusted
 for real money -- never assumed to work just because the math mirrors a model that did. Until
-then, `models/live.py` surfaces this as an optional, frequently-None field, and `scheduler/picks.py`
-deliberately never touches it: there's also no real bookmaker price to check a corners pick
-against (The Odds API doesn't list a corners market for soccer -- checked 2026-12-08, see
-PLAN.md), so this is display-only in `/match`, same treatment asian handicap/spreads are
-getting until there's a real pricing path for either.
+then, `models/live.py` surfaces this as an optional, frequently-None field; `scheduler/picks.py`
+only turns it into a real Pick once a real price AND the min-edge threshold both clear, same as
+every other market -- never a fabricated price.
 """
 from __future__ import annotations
 

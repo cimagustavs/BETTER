@@ -9,10 +9,11 @@ Linking itself (`find_event_id`) only ever looks at "h2h" rows: it's the one mar
 outcomes carry team names at all, so it's the only one that can identify WHICH odds-api event a
 fixture matches. Once an event_id is known, `outcome_name`/`odds_market_key` below resolve a
 specific Pick market (including totals/btts, added 2026-12-08 per your "every single bet
-analysed" request, and Asian handicap/spreads, added the same day per your "go further with all
-the bets it analyses" request) to the right odds_history row -- shared by `models/ev.py` (current
-best price) and `scheduler/settlement.py` (closing price) so the two never drift apart on
-vocabulary.
+analysed" request; Asian handicap/spreads, added the same day per your "go further with all
+the bets it analyses" request; and total corners/total cards, same day, once
+`ingestion/odds_api.OddsApiEventMarketsSource` gave them a real price to resolve against) to the
+right odds_history row -- shared by `models/ev.py` (current best price) and
+`scheduler/settlement.py` (closing price) so the two never drift apart on vocabulary.
 
 This exists for Phase 4's settlement/CLV capture (scheduler/settlement.py): a Pick is created
 against a Fixture, but its closing price lives in odds_history keyed by the Odds-API's own id.
@@ -62,10 +63,13 @@ def odds_market_key(pick_market: str) -> str | None:
     """Which `OddsHistory.market` group a Pick's specific market lives under -- "h2h" for the
     three 1X2 outcomes, "totals" for any over/under line, "btts" for both-teams-to-score, "spreads"
     (added 2026-12-08, per your "go further with all the bets it analyses" request) for an Asian
-    handicap line, home or away side. `(unverified)`: "spreads" is The Odds API's own documented
-    market key for a point-spread/handicap market across every sport it covers, including soccer
-    -- not confirmed against a live response in this session. None for a market odds_history still
-    has no concept of at all."""
+    handicap line, home or away side, and (same day) "alternate_totals_corners"/
+    "alternate_totals_cards" for a total-corners/total-cards line --
+    `ingestion/odds_api.OddsApiEventMarketsSource`'s own market keys, used as-is rather than
+    renamed, since there's no ambiguity to resolve the way "totals" (goals) already covers the
+    generic over/under group name. `(unverified)`: "spreads" and the two "alternate_totals_*" keys
+    are The Odds API's own documented market keys, not confirmed against a live response in this
+    session. None for a market odds_history still has no concept of at all."""
     if pick_market in ("home_win", "draw", "away_win"):
         return "h2h"
     if pick_market in ("btts_yes", "btts_no"):
@@ -74,6 +78,10 @@ def odds_market_key(pick_market: str) -> str | None:
         return "totals"
     if pick_market.startswith("home_handicap_") or pick_market.startswith("away_handicap_"):
         return "spreads"
+    if pick_market.startswith("corners_over_") or pick_market.startswith("corners_under_"):
+        return "alternate_totals_corners"
+    if pick_market.startswith("cards_over_") or pick_market.startswith("cards_under_"):
+        return "alternate_totals_cards"
     return None
 
 
@@ -88,7 +96,8 @@ def outcome_name(pick_market: str, home_name: str, away_name: str) -> str | None
     round-trips to the exact string stored); "btts" as plain "Yes"/"No"; "spreads" as the team's
     own name plus its SIGNED line, e.g. "Arsenal -0.5"/"Chelsea +0.5" (`:+g` so the home/away split
     at the same magnitude never collides -- see `ingestion/odds_api.py` for the matching ingest
-    side)."""
+    side); corners/cards (added 2026-12-08, `_over_under_outcome` below) the exact same
+    "Over 9.5"/"Under 9.5" shape as "totals", just under their own market keys."""
     h2h = {"home_win": home_name, "draw": "Draw", "away_win": away_name}
     if pick_market in h2h:
         return h2h[pick_market]
@@ -110,7 +119,25 @@ def outcome_name(pick_market: str, home_name: str, away_name: str) -> str | None
         except ValueError:
             return None
         return f"{team} {line_value:+g}"
+    if pick_market.startswith("corners_over_") or pick_market.startswith("corners_under_"):
+        return _over_under_outcome(pick_market, "corners_over_", "corners_under_")
+    if pick_market.startswith("cards_over_") or pick_market.startswith("cards_under_"):
+        return _over_under_outcome(pick_market, "cards_over_", "cards_under_")
     return None
+
+
+def _over_under_outcome(pick_market: str, over_prefix: str, under_prefix: str) -> str | None:
+    """Shared by corners/cards (added 2026-12-08) -- same "Over 9.5"/"Under 9.5" string shape as
+    the goals "totals" case above, just with a market-specific prefix to strip instead of the
+    generic "over_"/"under_" (corners/cards live under their OWN `OddsHistory.market` keys --
+    see `odds_market_key` -- so there's no collision risk in reusing the exact same outcome text)."""
+    is_over = pick_market.startswith(over_prefix)
+    line = pick_market[len(over_prefix):] if is_over else pick_market[len(under_prefix):]
+    try:
+        line_value = float(line)
+    except ValueError:
+        return None
+    return f"{'Over' if is_over else 'Under'} {line_value:g}"
 
 
 def find_event_id(

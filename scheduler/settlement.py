@@ -12,14 +12,22 @@ be the Fixture's own `source_event_id` (the id space `Fixture`/`Result`/`feature
 throughout), not The Odds API's event id -- `ingestion/event_linking.py` bridges the two only when
 resolving a closing price.
 
-`ingestion/odds_api.py` ingests h2h, totals, btts, and spreads/Asian handicap (totals/btts added
-2026-12-08 per your "every single bet analysed" request; spreads added the same day per your "go
-further with all the bets it analyses" request) -- CLV is computed for picks on any of those four
-groups. A pick on a market odds_history still has no concept of at all (whole-number/quarter
-handicap lines, say -- see `ingestion/event_linking.odds_market_key`) still gets hit/miss +
-profit_units settled (the pick's own `book_price` is enough for that), just with
+`ingestion/odds_api.py` ingests h2h, totals, btts, spreads/Asian handicap, and (same day,
+`OddsApiEventMarketsSource`) total corners/total cards -- CLV is computed for picks on any of
+those six groups. A pick on a market odds_history still has no concept of at all (whole-number/
+quarter handicap lines, say -- see `ingestion/event_linking.odds_market_key`) still gets hit/miss
++ profit_units settled (the pick's own `book_price` is enough for that), just with
 `closing_price`/`clv` left None, exactly as `Settlement.clv`'s own docstring says: "None if no
 closing line captured."
+
+Corners/cards picks have a SECOND, independent way to come up ungradeable beyond "odds_history
+has no concept of this market": `result.home_corners`/`away_corners`/`home_cards`/`away_cards`
+can still be None even once the fixture has finished, since `ingestion/api_football.py` only
+populates them going forward and isn't guaranteed to have run yet (see `db.models.Result`'s own
+docstring) -- `_market_hit` returns None for that case too, which the "unrecognized pick market"
+warning below will also fire for. That's an expected, temporary state during this market's
+ramp-up, not a bug to chase: the pick is simply retried next settlement tick once the real count
+arrives.
 """
 from __future__ import annotations
 
@@ -35,8 +43,9 @@ logger = get_logger(__name__)
 
 
 def _market_hit(market: str, result: Result) -> bool | None:
-    """True/False for a market this settlement logic knows how to grade; None for one it
-    doesn't recognize (logged, never silently scored wrong)."""
+    """True/False for a market this settlement logic knows how to grade; None for one it doesn't
+    recognize, OR (corners/cards) one it recognizes but can't grade yet because the real count
+    hasn't arrived (see module docstring) -- either way logged, never silently scored wrong."""
     if market == "home_win":
         return result.home_score > result.away_score
     if market == "draw":
@@ -65,6 +74,24 @@ def _market_hit(market: str, result: Result) -> bool | None:
             return None
         margin = (result.home_score - result.away_score) if is_home else (result.away_score - result.home_score)
         return (margin + line) > 0
+    if market.startswith("corners_over_") or market.startswith("corners_under_"):
+        if result.home_corners is None or result.away_corners is None:
+            return None  # real corner count never arrived for this fixture -- not an unknown market
+        try:
+            threshold = float(market.split("_", 2)[2])
+        except (ValueError, IndexError):
+            return None
+        total = result.home_corners + result.away_corners
+        return total > threshold if market.startswith("corners_over_") else total < threshold
+    if market.startswith("cards_over_") or market.startswith("cards_under_"):
+        if result.home_cards is None or result.away_cards is None:
+            return None  # same gap as corners above
+        try:
+            threshold = float(market.split("_", 2)[2])
+        except (ValueError, IndexError):
+            return None
+        total = result.home_cards + result.away_cards
+        return total > threshold if market.startswith("cards_over_") else total < threshold
     return None
 
 

@@ -1,7 +1,7 @@
 import responses
 
 from db.models import OddsHistory, RawSnapshot
-from ingestion.odds_api import BASE_URL, OddsApiSource
+from ingestion.odds_api import BASE_URL, OddsApiEventMarketsSource, OddsApiSource
 
 SAMPLE_EVENT = [
     {
@@ -155,4 +155,87 @@ def test_validate_false_on_empty_response(tmp_path, monkeypatch):
 
     source = OddsApiSource(sport="football", sport_keys=["soccer_epl"])
     raw = source.fetch(ttl_seconds=0)
+    assert source.validate(raw) is False
+
+
+SAMPLE_EVENT_ODDS_RESPONSE = {
+    "id": "evt789",
+    "sport_key": "soccer_epl",
+    "home_team": "Arsenal",
+    "away_team": "Chelsea",
+    "bookmakers": [
+        {
+            "key": "pinnacle",
+            "title": "Pinnacle",
+            "markets": [
+                {
+                    "key": "alternate_totals_corners",
+                    "outcomes": [
+                        {"name": "Over", "price": 1.9, "point": 9.5},
+                        {"name": "Under", "price": 1.9, "point": 9.5},
+                    ],
+                },
+                {
+                    "key": "alternate_totals_cards",
+                    "outcomes": [
+                        {"name": "Over", "price": 1.85, "point": 3.5},
+                        {"name": "Under", "price": 1.95, "point": 3.5},
+                    ],
+                },
+                {
+                    # a corners/cards market this class doesn't fetch yet (no model output for
+                    # it) -- must be skipped, never crash
+                    "key": "corners_1x2",
+                    "outcomes": [{"name": "Arsenal", "price": 2.1}],
+                },
+            ],
+        }
+    ],
+}
+
+
+@responses.activate
+def test_event_markets_source_fetches_and_stores_corners_and_cards(db, tmp_path, monkeypatch):
+    monkeypatch.setenv("INGESTION_CACHE_DIR", str(tmp_path))
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    responses.add(
+        responses.GET,
+        f"{BASE_URL}/soccer_epl/events/evt789/odds",
+        json=SAMPLE_EVENT_ODDS_RESPONSE,
+        status=200,
+    )
+
+    source = OddsApiEventMarketsSource()
+    raw = source.fetch(event_refs=[("soccer_epl", "evt789")], ttl_seconds=0)
+    assert source.validate(raw) is True
+
+    n = source.store(db, raw)
+    db.commit()
+    # 2 corners outcomes + 2 cards outcomes; corners_1x2 is skipped (no model for it yet)
+    assert n == 4
+
+    history = db.query(OddsHistory).filter_by(event_id="evt789").all()
+    by_market = {}
+    for row in history:
+        by_market.setdefault(row.market, set()).add(row.outcome)
+
+    assert by_market["alternate_totals_corners"] == {"Over 9.5", "Under 9.5"}
+    assert by_market["alternate_totals_cards"] == {"Over 3.5", "Under 3.5"}
+    assert "corners_1x2" not in by_market
+
+
+@responses.activate
+def test_event_markets_source_validate_false_when_no_event_resolved(tmp_path, monkeypatch):
+    import ingestion.base as base_mod
+    monkeypatch.setattr(base_mod, "CACHE_DIR", str(tmp_path))
+
+    responses.add(
+        responses.GET, f"{BASE_URL}/soccer_epl/events/missing-evt/odds",
+        json={"message": "Event not found"}, status=404,
+    )
+
+    source = OddsApiEventMarketsSource()
+    raw = source.fetch(event_refs=[("soccer_epl", "missing-evt")], ttl_seconds=0)
     assert source.validate(raw) is False

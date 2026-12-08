@@ -1,6 +1,7 @@
 """API-Football ingestion -- adds lineups and injury flags that football-data.org's free tier
 doesn't expose (see PLAN.md open question #2), plus (added 2026-12-08) each finished fixture's
-corner-kick count, feeding `models/baselines/football_corners.py`.
+corner-kick count and total card count, feeding `models/baselines/football_corners.py` and
+`models/baselines/football_cards.py` respectively.
 
 This module does NOT create fixtures. football-data.org and API-Football use unrelated fixture
 ID spaces, so there's nothing to upsert against until a fixture already exists -- it matches
@@ -13,16 +14,17 @@ Lineups/injuries are a pre-match snapshot, not a history: each store() call repl
 "starting" an hour later is the normal case, and PLAN.md's feature list only calls for current
 lineup/injury flags, not their history.
 
-Corner kicks are fetched via `/fixtures/statistics`, ONLY for fixtures this call's own status
-field reports finished (`FIXTURE_FINISHED_STATUSES`) -- the endpoint has nothing useful to return
-before kickoff. `(unverified)`: the exact statistics response shape ("Corner Kicks" as the stat
-`type` string, one block per team) is per API-Football's publicly documented endpoint, not
-confirmed against a live response in this session; a response that doesn't match is simply
-skipped (0 rows), never a crash. Written onto the matching `Result` row (created by
-football_data.py's own result ingestion) -- if that row doesn't exist yet, this is retried next
-tick, same pattern as the fixture-matching miss below. This can only ever populate corner data
-going FORWARD from whenever this call started running, never retroactively -- see
-`db.models.Result`'s own docstring.
+Corner kicks and cards are both fetched from the SAME `/fixtures/statistics` response, ONLY for
+fixtures this call's own status field reports finished (`FIXTURE_FINISHED_STATUSES`) -- the
+endpoint has nothing useful to return before kickoff. `(unverified)`: the exact statistics
+response shape ("Corner Kicks"/"Yellow Cards"/"Red Cards" as the stat `type` strings, one block
+per team) is per API-Football's publicly documented endpoint, not confirmed against a live
+response in this session (see `_store_cards`'s own docstring for how the cards strings were
+corroborated instead); a response that doesn't match is simply skipped (0 rows), never a crash.
+Written onto the matching `Result` row (created by football_data.py's own result ingestion) -- if
+that row doesn't exist yet, this is retried next tick, same pattern as the fixture-matching miss
+below. This can only ever populate corner/card data going FORWARD from whenever this call started
+running, never retroactively -- see `db.models.Result`'s own docstring.
 
 Rate limits depend on your API-Football plan -- the free "Basic" plan is commonly documented as
 10 req/min / 100 req/day; verify against your own dashboard and adjust `min_interval_seconds`
@@ -165,7 +167,9 @@ class ApiFootballSource(IngestionSource):
 
         statistics_payload = payload.get("statistics", {}).get(af_id)
         if isinstance(statistics_payload, dict):
-            rows += self._store_corners(db, fixture_row.id, teams, statistics_payload.get("response") or [])
+            stats_response = statistics_payload.get("response") or []
+            rows += self._store_corners(db, fixture_row.id, teams, stats_response)
+            rows += self._store_cards(db, fixture_row.id, teams, stats_response)
         return rows
 
     def _match_fixture(self, db: Session, code: str, home: str, away: str, kickoff: str) -> Fixture | None:
@@ -228,6 +232,51 @@ class ApiFootballSource(IngestionSource):
 
         result.home_corners = home_corners
         result.away_corners = away_corners
+        return 1
+
+    def _store_cards(self, db: Session, fixture_id: int, teams: dict, statistics: list) -> int:
+        """Same shape as `_store_corners`, over the SAME `/fixtures/statistics` blocks (added
+        2026-12-08, `models/baselines/football_cards.py`) -- summing "Yellow Cards" + "Red Cards"
+        into one total per team, since a "Total Cards" betting market counts every card the same,
+        not a weighted "booking points" scheme. `(unverified)`: both stat `type` strings are per
+        API-Football's publicly documented endpoint, not confirmed against a live response in
+        this session -- the vendor's own docs page is behind a Cloudflare bot-challenge this
+        session's fetches can't pass, so this is corroborated instead via two independent
+        secondary sources (API-Football's own blog post and a third-party course, both listing
+        the same two type strings alongside "Corner Kicks"). Same null discipline as corners:
+        either type missing or null for a team means that team's total is unavailable -- skipped
+        (0 rows), never assumed zero, even though a true zero-red-cards match is the common case
+        and might be the real reason a "Red Cards" entry is missing rather than untracked data."""
+        result = db.query(Result).filter_by(fixture_id=fixture_id).one_or_none()
+        if result is None:
+            return 0
+
+        home_id = (teams.get("home") or {}).get("id")
+        away_id = (teams.get("away") or {}).get("id")
+        yellow_by_team_id: dict = {}
+        red_by_team_id: dict = {}
+        for block in statistics:
+            team_id = (block.get("team") or {}).get("id")
+            for stat in block.get("statistics") or []:
+                if stat.get("type") == "Yellow Cards":
+                    yellow_by_team_id[team_id] = stat.get("value")
+                elif stat.get("type") == "Red Cards":
+                    red_by_team_id[team_id] = stat.get("value")
+
+        def _total_cards(team_id):
+            yellow = yellow_by_team_id.get(team_id)
+            red = red_by_team_id.get(team_id)
+            if yellow is None or red is None:
+                return None
+            return yellow + red
+
+        home_cards = _total_cards(home_id)
+        away_cards = _total_cards(away_id)
+        if home_cards is None or away_cards is None:
+            return 0
+
+        result.home_cards = home_cards
+        result.away_cards = away_cards
         return 1
 
     def _store_injuries(self, db: Session, fixture_id: int, injuries: list) -> int:
