@@ -138,12 +138,17 @@ correction) that returns `None` -- and is expected to, for a long while -- until
 with real corner data accumulate; no backtest exists yet since there's no historical corner data
 to walk forward over. 201 tests passing (up from 191), 0 regressions.
 
-**Community autorole (added 2026-12-08, per your request):** set `COMMUNITY_ROLE_ID` and every new
-(non-bot) member gets that role immediately on join -- unconditionally, independent of
-`INVITE_REWARD_ROLE_ID`'s invite-based reward logic. Wired into both `invite_tracker.py` (what
-`signal_bot.py` actually runs today) and `bot/client.py` (the new, not-yet-cut-over pipeline), so
-it's live right away rather than waiting on that cutover. Left unset, no autorole is granted. 204
-tests passing (up from 201), 0 regressions.
+**Community role via rules-agreement gate (added 2026-12-08, per your request):** set
+`COMMUNITY_ROLE_ID` and `RULES_CHANNEL_ID`, and new members get that role only after clicking
+**I Agree** on a rules + basic-info message (English first, then Latvian) posted once to
+`RULES_CHANNEL_ID` -- never automatically on join. *(Corrects an earlier version of this feature
+that granted the role unconditionally on join; that behavior is fully replaced, not layered on.)*
+Shared logic lives in `bot/rules.py` (the embeds, the persistent button, the state file), imported
+by both `invite_tracker.py` (what `signal_bot.py` actually runs today) and `bot/client.py` (the
+new, not-yet-cut-over pipeline), so it's live right away rather than waiting on that cutover and
+wording/behavior can't drift between the two. The rules text is a DRAFT template -- review and
+edit it before this goes live for real. Left unset, no rules message is posted and the role can
+only be granted manually. 212 tests passing (up from 204), 0 regressions.
 
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;

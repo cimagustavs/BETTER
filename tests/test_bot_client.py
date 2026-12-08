@@ -3,7 +3,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from db.models import Fixture, Pick, Settlement
-from bot.client import _unposted_picks, build_bot, post_due_picks, post_weekly_recap
+from bot.client import _unposted_picks, build_bot, ensure_rules_posted, post_due_picks, post_weekly_recap
 
 SPORT = "football"
 KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
@@ -42,8 +42,8 @@ class _FakeChannel:
         self.sent_kwargs = []
         self._next_id = 1000
 
-    async def send(self, *, embed, **kwargs):
-        self.sent.append(embed)
+    async def send(self, *, embed=None, embeds=None, **kwargs):
+        self.sent.append(embed if embed is not None else embeds)
         self.sent_kwargs.append(kwargs)
         self._next_id += 1
         return _FakeMessage(self._next_id)
@@ -52,6 +52,7 @@ class _FakeChannel:
 class _FakeBot:
     def __init__(self, channel):
         self._channel = channel
+        self.rules_view = "fake-rules-view"
 
     def get_channel(self, channel_id):
         return self._channel
@@ -156,84 +157,37 @@ def test_build_bot_constructs_without_connecting():
     assert bot.intents.members is True
 
 
-class _FakeRole:
-    def __init__(self, role_id):
-        self.id = role_id
-        self.name = f"role-{role_id}"
+def test_ensure_rules_posted_sends_both_embeds_and_marks_posted(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", "789")
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", str(tmp_path / "rules_state.json"))
+    channel = _FakeChannel()
+    bot = _FakeBot(channel)
+
+    posted = asyncio.run(ensure_rules_posted(bot))
+
+    assert posted is True
+    assert len(channel.sent) == 1
+    assert len(channel.sent[0]) == 2  # English embed, then Latvian
+    assert channel.sent_kwargs[0]["view"] is bot.rules_view
+    # a second call must not re-post -- rules_state.json now says "posted"
+    posted2 = asyncio.run(ensure_rules_posted(bot))
+    assert posted2 is False
+    assert len(channel.sent) == 1
 
 
-class _FakeGuild:
-    def __init__(self, guild_id, roles_by_id=None):
-        self.id = guild_id
-        self._roles_by_id = roles_by_id or {}
+def test_ensure_rules_posted_is_a_noop_without_a_configured_channel(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", None)
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", str(tmp_path / "rules_state.json"))
 
-    def get_role(self, role_id):
-        return self._roles_by_id.get(role_id)
+    posted = asyncio.run(ensure_rules_posted(_FakeBot(_FakeChannel())))
 
-    async def invites(self):
-        return []  # no invites configured -- on_member_join's invite-attribution bails out early
-
-    def get_channel(self, channel_id):
-        return None
+    assert posted is False
 
 
-class _FakeMember:
-    def __init__(self, guild, is_bot=False):
-        self.guild = guild
-        self.bot = is_bot
-        self.roles = []
-        self.added = []
+def test_ensure_rules_posted_is_a_noop_when_the_channel_is_not_cached(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", "789")
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", str(tmp_path / "rules_state.json"))
 
-    async def add_roles(self, role, reason=None):
-        self.added.append((role.id, reason))
-        self.roles.append(role)
+    posted = asyncio.run(ensure_rules_posted(_FakeBot(None)))
 
-
-async def _dispatch_member_join(bot, member):
-    """discord.py's `Bot.dispatch` schedules the registered listener as a task on `bot.loop`,
-    which only exists once async setup has run -- not a plain function call, so every test that
-    exercises an `on_member_join`/`on_member_remove` closure needs this same little dance."""
-    await bot._async_setup_hook()
-    bot.invite_cache = {}
-    bot.invite_state = {"counts": {}, "invitees": {}}
-    bot.dispatch("member_join", member)
-    await asyncio.sleep(0.05)
-
-
-def test_on_member_join_grants_the_community_autorole(monkeypatch):
-    monkeypatch.setattr("bot.client.GUILD_ID", 1)
-    monkeypatch.setattr("bot.client.COMMUNITY_ROLE_ID", 42)
-    monkeypatch.setattr("bot.client.INVITE_REWARD_ROLE_ID", None)
-    bot = build_bot()
-    guild = _FakeGuild(1, roles_by_id={42: _FakeRole(42)})
-    member = _FakeMember(guild)
-
-    asyncio.run(_dispatch_member_join(bot, member))
-
-    assert member.added == [(42, "Community autorole on join")]
-
-
-def test_on_member_join_is_a_noop_without_a_configured_community_role(monkeypatch):
-    monkeypatch.setattr("bot.client.GUILD_ID", 1)
-    monkeypatch.setattr("bot.client.COMMUNITY_ROLE_ID", None)
-    monkeypatch.setattr("bot.client.INVITE_REWARD_ROLE_ID", None)
-    bot = build_bot()
-    guild = _FakeGuild(1)
-    member = _FakeMember(guild)
-
-    asyncio.run(_dispatch_member_join(bot, member))
-
-    assert member.added == []
-
-
-def test_on_member_join_skips_bots_entirely_no_autorole_granted(monkeypatch):
-    monkeypatch.setattr("bot.client.GUILD_ID", 1)
-    monkeypatch.setattr("bot.client.COMMUNITY_ROLE_ID", 42)
-    monkeypatch.setattr("bot.client.INVITE_REWARD_ROLE_ID", None)
-    bot = build_bot()
-    guild = _FakeGuild(1, roles_by_id={42: _FakeRole(42)})
-    member = _FakeMember(guild, is_bot=True)
-
-    asyncio.run(_dispatch_member_join(bot, member))
-
-    assert member.added == []
+    assert posted is False
