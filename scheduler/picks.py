@@ -57,7 +57,18 @@ DEFAULT_LEAD_WINDOW_HOURS = 2.0  # a fixture becomes eligible once its kickoff d
 DEFAULT_MIN_EDGE = 0.03          # model_prob - market_implied_prob must clear this to post at all
 DEFAULT_GOLD_CONFIDENCE = 0.55   # model_prob >= this -> "gold" (mirrors old PREMIUM_THRESHOLD)
 DEFAULT_SILVER_CONFIDENCE = 0.45  # model_prob >= this (but below gold) -> "silver"; else "free"
-PRIMARY_COMPETITION_CODE = "PL"  # same documented single-competition scope as scheduler/retrain.py
+PRIMARY_COMPETITION_CODE = "PL"  # this function's own default when called for a single competition
+# Every competition pick generation + retraining actively runs for (added 2026-12-08, per your "I
+# want every big league to be posted" request) -- scheduler/jobs.py loops over this, not just
+# PRIMARY_COMPETITION_CODE, for both picks_generation_tick and weekly_retrain_tick. Deliberately a
+# separate, hand-maintained list from ingestion/football_data.py's COMPETITIONS (which is every
+# competition we *ingest* fixtures/results for): ingesting a new competition should be a free,
+# unconditional data-coverage decision, but actively retraining a champion and posting real picks
+# for one is a deliberate choice that should happen once it has comparable backtested history, not
+# silently the moment ingestion adds a new code. Today the two lists happen to have the same
+# members; add to this one only when that's actually been decided, not just because
+# football_data.py already fetches it.
+TRACKED_COMPETITION_CODES = ("PL", "PD", "SA", "BL1", "FL1", "CL", "WC")
 
 
 def _assign_tier(db: Session, model_prob: float) -> str:
@@ -195,7 +206,7 @@ def generate_picks_for_upcoming(
     kelly_fraction = get_float(db, "kelly_fraction", DEFAULT_KELLY_FRACTION)
     kelly_cap = get_float(db, "kelly_cap", DEFAULT_KELLY_CAP)
 
-    poisson_champion = registry.get_champion(db, sport, "poisson_elo_form")
+    poisson_champion = registry.get_champion(db, sport, "poisson_elo_form", competition_code)
 
     created: list[Pick] = []
     for fixture in _upcoming_fixtures(db, sport, competition_code, lead_window_hours):

@@ -69,20 +69,22 @@ def _gen_matches_with_cards(n: int, start=datetime(2024, 1, 1, tzinfo=timezone.u
     return matches
 
 
-def _promote_poisson_champion(db, alpha: float = 0.3):
+def _promote_poisson_champion(db, alpha: float = 0.3, competition_code: str = COMP):
     model = registry.register_model(
-        db, sport=SPORT, family="poisson_elo_form", version="v1", metrics={"calibration_alpha": alpha},
+        db, sport=SPORT, family="poisson_elo_form", competition_code=competition_code, version="v1",
+        metrics={"calibration_alpha": alpha},
     )
     registry.promote(db, model)
     return model
 
 
-def _promote_logreg_champion(db, matches: list[MatchRecord], tmp_path):
+def _promote_logreg_champion(db, matches: list[MatchRecord], tmp_path, competition_code: str = COMP):
     fitted = football_logreg.fit(matches)
     path = str(tmp_path / "logreg.pkl")
     football_logreg.save(fitted, path)
     model = registry.register_model(
-        db, sport=SPORT, family="logreg", version="v1", metrics={}, artifact_path=path,
+        db, sport=SPORT, family="logreg", competition_code=competition_code, version="v1", metrics={},
+        artifact_path=path,
     )
     registry.promote(db, model)
     return model
@@ -166,7 +168,7 @@ def test_combined_result_matches_combine_1x2_of_both_models_own_numbers(db, tmp_
 
     stats = football_features.build_team_stats(matches)
     poisson_pred = football_poisson_elo.match_probabilities(stats, "Alpha", "Bravo", calibration_alpha=0.3)
-    logreg_fitted = football_logreg.load(registry.get_champion(db, SPORT, "logreg").artifact_path)
+    logreg_fitted = football_logreg.load(registry.get_champion(db, SPORT, "logreg", COMP).artifact_path)
     logreg_probs = football_logreg.predict_match(matches, logreg_fitted, "Alpha", "Bravo", AS_OF)
 
     expected = combine_1x2(
@@ -201,6 +203,39 @@ def test_corners_over_under_is_populated_once_real_corner_data_exists(db):
     assert set(pred.corners_over_under) == {8.5, 9.5, 10.5, 11.5}
     for sides in pred.corners_over_under.values():
         assert abs(sides["over"] + sides["under"] - 1.0) < 1e-9
+
+
+def test_a_competitions_own_champion_is_not_used_for_a_different_competition(db):
+    """The exact production risk this feature fixes: before `competition_code` existed on
+    MLModel, there was only ONE global poisson_elo_form champion -- a second competition's
+    prediction would have silently used PL's fitted parameters on its own stats."""
+    pl_matches = _gen_matches(60)
+    _insert(db, pl_matches, competition_code="PL")
+    _promote_poisson_champion(db, alpha=0.3, competition_code="PL")
+
+    pd_matches = _gen_matches(60)
+    _insert(db, pd_matches, competition_code="PD")
+    # No champion registered for PD yet.
+
+    assert predict_live_match(db, "PD", "Alpha", "Bravo", as_of=AS_OF) is None
+    assert predict_live_match(db, "PL", "Alpha", "Bravo", as_of=AS_OF) is not None
+
+
+def test_each_competition_gets_its_own_independent_prediction(db):
+    pl_matches = _gen_matches(60)
+    _insert(db, pl_matches, competition_code="PL")
+    _promote_poisson_champion(db, alpha=0.3, competition_code="PL")
+
+    pd_matches = _gen_matches(60)
+    _insert(db, pd_matches, competition_code="PD")
+    _promote_poisson_champion(db, alpha=0.5, competition_code="PD")
+
+    pl_pred = predict_live_match(db, "PL", "Alpha", "Bravo", as_of=AS_OF)
+    pd_pred = predict_live_match(db, "PD", "Alpha", "Bravo", as_of=AS_OF)
+
+    assert pl_pred is not None and pd_pred is not None
+    assert registry.get_champion(db, SPORT, "poisson_elo_form", "PL").metrics["calibration_alpha"] == 0.3
+    assert registry.get_champion(db, SPORT, "poisson_elo_form", "PD").metrics["calibration_alpha"] == 0.5
 
 
 def test_cards_over_under_is_populated_once_real_card_data_exists(db):

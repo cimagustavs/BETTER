@@ -16,9 +16,12 @@ their FROZEN promoted parameters -- never a fresh fit here, for the same reason
 scheduler/retrain.py's promotion gate never re-fits the champion to compare against it: a live
 prediction must reflect the model that actually won promotion, not a new one nobody has graded.
 
-Only football is supported right now, and only the one competition scheduler/retrain.py actually
-retrains against (`PRIMARY_COMPETITION_CODE = "PL"`) will ever have a usable champion -- the same
-documented scope limit as retrain.py itself.
+Only football is supported right now. Every competition in `scheduler.picks.TRACKED_COMPETITION_CODES`
+can have its own usable champion (added 2026-12-08, per your "I want every big league to be
+posted" request) -- `registry.get_champion` is keyed on `(sport, family, competition_code)`, not
+just `(sport, family)`, so a competition with no retrained champion of its own (not enough ingested
+history yet) simply returns None here, same as `min_games` failing for a thin team: never a
+cross-competition champion applied to the wrong league's stats.
 """
 from __future__ import annotations
 
@@ -80,7 +83,7 @@ def predict_live_match(
     as_of = as_of or datetime.now(timezone.utc)
     matches = load_finished_matches(db, competition_code, as_of=as_of)
 
-    poisson_champion = registry.get_champion(db, SPORT, POISSON_FAMILY)
+    poisson_champion = registry.get_champion(db, SPORT, POISSON_FAMILY, competition_code)
     if poisson_champion is None:
         return None
 
@@ -98,7 +101,7 @@ def predict_live_match(
     predictions_1x2 = [(poisson_pred["home_win"], poisson_pred["draw"], poisson_pred["away_win"])]
     models_combined = [POISSON_FAMILY]
 
-    logreg_champion = registry.get_champion(db, SPORT, LOGREG_FAMILY)
+    logreg_champion = registry.get_champion(db, SPORT, LOGREG_FAMILY, competition_code)
     if logreg_champion is not None and logreg_champion.artifact_path:
         fitted = football_logreg.load(logreg_champion.artifact_path)
         if fitted is not None:

@@ -64,25 +64,35 @@ def test_recent_picks_filters_by_sport(db):
 
 def test_find_upcoming_fixture_finds_a_future_scheduled_match(db):
     _fixture(db, event_id="fd-1", kickoff=datetime.now(timezone.utc) + timedelta(hours=1))
-    found = find_upcoming_fixture(db, COMP, "Arsenal", "Chelsea")
+    found = find_upcoming_fixture(db, "Arsenal", "Chelsea")
+    assert found is not None
+    assert found.source_event_id == "fd-1"
+
+
+def test_find_upcoming_fixture_finds_a_match_in_any_tracked_competition(db):
+    """Not just PL -- scheduler.picks.TRACKED_COMPETITION_CODES covers every big league now."""
+    fixture = _fixture(db, event_id="fd-1", kickoff=datetime.now(timezone.utc) + timedelta(hours=1))
+    fixture.competition_code, fixture.competition_name = "PD", "La Liga"
+    db.flush()
+    found = find_upcoming_fixture(db, "Arsenal", "Chelsea")
     assert found is not None
     assert found.source_event_id == "fd-1"
 
 
 def test_find_upcoming_fixture_ignores_past_fixtures(db):
     _fixture(db, event_id="fd-1", kickoff=datetime.now(timezone.utc) - timedelta(hours=1), status="FINISHED")
-    assert find_upcoming_fixture(db, COMP, "Arsenal", "Chelsea") is None
+    assert find_upcoming_fixture(db, "Arsenal", "Chelsea") is None
 
 
 def test_build_match_reply_is_a_string_when_no_fixture_is_scheduled(db):
-    reply = build_match_reply(db, COMP, "Arsenal", "Chelsea")
+    reply = build_match_reply(db, "Arsenal", "Chelsea")
     assert isinstance(reply, str)
     assert "No upcoming" in reply
 
 
 def test_build_match_reply_is_a_string_when_no_champion_exists(db):
     _fixture(db, event_id="fd-1", kickoff=datetime.now(timezone.utc) + timedelta(hours=1))
-    reply = build_match_reply(db, COMP, "Arsenal", "Chelsea")
+    reply = build_match_reply(db, "Arsenal", "Chelsea")
     assert isinstance(reply, str)
     assert "Not enough data" in reply
 
@@ -119,16 +129,39 @@ def test_model_summary_reports_no_champion_when_none_exists(db):
     assert all(s["status"] == "no champion yet" for s in summaries)
 
 
+def test_model_summary_reports_one_entry_per_tracked_competition_and_family(db):
+    from scheduler.picks import TRACKED_COMPETITION_CODES
+    from bot.commands.model import TRACKED_FAMILIES
+
+    summaries = model_summary(db)
+    assert len(summaries) == len(TRACKED_COMPETITION_CODES) * len(TRACKED_FAMILIES)
+    assert {s["competition_code"] for s in summaries} == set(TRACKED_COMPETITION_CODES)
+
+
 def test_model_summary_reports_the_champions_version_and_metrics(db):
     model = registry.register_model(
-        db, sport=SPORT, family="poisson_elo_form", version="v1", metrics={"calibration_alpha": 0.3},
+        db, sport=SPORT, family="poisson_elo_form", competition_code="PL", version="v1",
+        metrics={"calibration_alpha": 0.3},
     )
     registry.promote(db, model)
 
     summaries = model_summary(db)
-    poisson = next(s for s in summaries if s["family"] == "poisson_elo_form")
+    poisson = next(s for s in summaries if s["family"] == "poisson_elo_form" and s["competition_code"] == "PL")
     assert poisson["version"] == "v1"
     assert poisson["metrics"]["calibration_alpha"] == 0.3
+
+
+def test_model_summary_keeps_different_competitions_independent(db):
+    pl_model = registry.register_model(
+        db, sport=SPORT, family="poisson_elo_form", competition_code="PL", version="v1", metrics={},
+    )
+    registry.promote(db, pl_model)
+
+    summaries = model_summary(db)
+    pl_entry = next(s for s in summaries if s["family"] == "poisson_elo_form" and s["competition_code"] == "PL")
+    pd_entry = next(s for s in summaries if s["family"] == "poisson_elo_form" and s["competition_code"] == "PD")
+    assert pl_entry["version"] == "v1"
+    assert pd_entry["status"] == "no champion yet"
 
 
 # --- bankroll.py -------------------------------------------------------

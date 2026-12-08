@@ -69,3 +69,50 @@ def test_retire_clears_champion_status(db):
     registry.retire(db, model)
     assert model.status == ModelStatus.RETIRED.value
     assert registry.get_champion(db, SPORT, FAMILY) is None
+
+
+# --- competition_code isolation (added 2026-12-08, "every big league") ------
+
+def test_different_competitions_have_independent_champions(db):
+    pl = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PL", version="v1", metrics={})
+    registry.promote(db, pl)
+    pd = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PD", version="v1", metrics={})
+    registry.promote(db, pd)
+
+    assert registry.get_champion(db, SPORT, FAMILY, "PL").id == pl.id
+    assert registry.get_champion(db, SPORT, FAMILY, "PD").id == pd.id
+
+
+def test_promoting_one_competitions_challenger_does_not_retire_another_competitions_champion(db):
+    pl = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PL", version="v1", metrics={})
+    registry.promote(db, pl)
+    pd_challenger = registry.register_model(
+        db, sport=SPORT, family=FAMILY, competition_code="PD", version="v1", metrics={},
+    )
+
+    registry.promote(db, pd_challenger)
+
+    assert pl.status == ModelStatus.CHAMPION.value  # untouched by PD's promotion
+    assert registry.get_champion(db, SPORT, FAMILY, "PL").id == pl.id
+
+
+def test_a_competition_with_no_champion_yet_does_not_see_another_competitions_champion(db):
+    pl = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PL", version="v1", metrics={})
+    registry.promote(db, pl)
+
+    assert registry.get_champion(db, SPORT, FAMILY, "PD") is None
+
+
+def test_rollback_is_scoped_to_its_own_competition(db):
+    pl_first = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PL", version="v1", metrics={})
+    registry.promote(db, pl_first)
+    pl_second = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PL", version="v2", metrics={})
+    registry.promote(db, pl_second)
+    pd = registry.register_model(db, sport=SPORT, family=FAMILY, competition_code="PD", version="v1", metrics={})
+    registry.promote(db, pd)
+
+    restored = registry.rollback(db, SPORT, FAMILY, "PL")
+
+    assert restored.id == pl_first.id
+    assert registry.get_champion(db, SPORT, FAMILY, "PL").id == pl_first.id
+    assert registry.get_champion(db, SPORT, FAMILY, "PD").id == pd.id  # untouched
