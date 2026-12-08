@@ -129,6 +129,14 @@ class RulesAgreeView(discord.ui.View):
         custom_id=RULES_BUTTON_CUSTOM_ID,
     )
     async def agree(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        # Deferred FIRST, before add_roles below -- that's a real Discord API round-trip, and
+        # acking only after it completes (the original bug here) means any slip past Discord's
+        # 3-second interaction deadline (cold start, rate limit, a slow network tick) times the
+        # click out with zero feedback: "The application didn't respond in time", no exception
+        # raised on our side to even catch. Deferring immediately removes that deadline (up to 15
+        # minutes to followup.send after), independent of how slow add_roles turns out to be.
+        await interaction.response.defer(ephemeral=True)
+
         role = (
             interaction.guild.get_role(self.community_role_id)
             if self.community_role_id and interaction.guild else None
@@ -137,19 +145,26 @@ class RulesAgreeView(discord.ui.View):
         outcome = agree_outcome(role is not None, already_has_role)
 
         if outcome == "no_role_configured":
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "The community role isn't configured yet — let an admin know.", ephemeral=True,
             )
             return
         if outcome == "already_member":
-            await interaction.response.send_message("You already have access. ✅", ephemeral=True)
+            await interaction.followup.send("You already have access. ✅", ephemeral=True)
             return
         try:
             await interaction.user.add_roles(role, reason="Agreed to community rules")
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "✅ Welcome! You now have access to the community.", ephemeral=True,
             )
         except discord.Forbidden:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "I couldn't grant the role — missing permission. Let an admin know.", ephemeral=True,
+            )
+        except Exception as e:
+            # Last-resort net: whatever else goes wrong, the member still gets SOME feedback
+            # instead of the silent timeout this whole fix is about.
+            print(f"[rules] unexpected error granting community role: {e}")
+            await interaction.followup.send(
+                "Something went wrong granting the role — let an admin know.", ephemeral=True,
             )
