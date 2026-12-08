@@ -9,15 +9,20 @@ LVBet turned out to have no developer API and isn't in The Odds API's bookmaker 
 region, so there's no single "main book" dependency; the EV pathway compares the model's
 probability against this market consensus instead.
 
-Markets requested: `h2h`, `totals`, `btts` (totals/btts added 2026-12-08, per your "every single
-bet analysed" request -- `models/live.py` already computes real over/under and BTTS
-probabilities, but had nothing real to check them against until now). `(unverified)`: the exact
-"totals"/"btts" market key names and their tier availability are per The Odds API's documented
-market list, not confirmed against a live response in this session. `store()` only ever persists
-market keys it recognizes (see `KNOWN_MARKET_KEYS`) -- a key the account isn't entitled to, or
-that The Odds API renames, degrades to "no extra rows for that market," never a crash. A totals
-line is stored as "Over 2.5"/"Under 2.5" (outcome name + the market's own "point" field), matching
-`ingestion/event_linking.outcome_name`'s own `:g` formatting so the two sides round-trip exactly.
+Markets requested: `h2h`, `totals`, `btts`, `spreads` (totals/btts added 2026-12-08 per your "every
+single bet analysed" request; spreads added the same day per your "go further with all the bets it
+analyses" request -- `models/live.py` already computes real over/under, BTTS, and Asian handicap
+probabilities, but had nothing real to check handicap against until now). `(unverified)`: the
+exact "totals"/"btts"/"spreads" market key names and their tier availability are per The Odds
+API's documented market list, not confirmed against a live response in this session. `store()`
+only ever persists market keys it recognizes (see `KNOWN_MARKET_KEYS`) -- a key the account isn't
+entitled to, or that The Odds API renames, degrades to "no extra rows for that market," never a
+crash. A totals line is stored as "Over 2.5"/"Under 2.5" (outcome name + the market's own "point"
+field); a spreads line as the team's own name plus its SIGNED point, e.g. "Arsenal -1.5" (the
+explicit `:+g` sign is what lets the home/away side of the SAME magnitude round-trip to two
+different outcome strings, unlike totals where the side is already in the outcome's own "name").
+Both match `ingestion/event_linking.outcome_name`'s own formatting exactly, so the two sides never
+drift apart.
 """
 import os
 from datetime import datetime, timezone
@@ -42,8 +47,8 @@ FOOTBALL_SPORT_KEYS = [
 UFC_SPORT_KEY = "mma_mixed_martial_arts"
 
 REGION = "eu"
-MARKETS = "h2h,totals,btts"
-KNOWN_MARKET_KEYS = {"h2h", "totals", "btts"}
+MARKETS = "h2h,totals,btts,spreads"
+KNOWN_MARKET_KEYS = {"h2h", "totals", "btts", "spreads"}
 
 
 class OddsApiSource(IngestionSource):
@@ -97,6 +102,11 @@ class OddsApiSource(IngestionSource):
                                 if point is None:
                                     continue  # a totals outcome with no line isn't gradeable
                                 outcome_name = f"{outcome_name} {point:g}"
+                            elif market_key == "spreads":
+                                point = outcome.get("point")
+                                if point is None:
+                                    continue  # a spreads outcome with no line isn't gradeable
+                                outcome_name = f"{outcome_name} {point:+g}"
                             db.add(OddsHistory(
                                 sport=self.sport,
                                 event_id=event_id,

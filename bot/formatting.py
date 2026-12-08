@@ -39,7 +39,11 @@ def market_label(market: str, home_team: str, away_team: str) -> str:
     """Public: `bot/commands/betslip.py` reuses this to describe a `Pick.market` as a leg
     without duplicating the mapping. Over/under lines (added 2026-12-08, alongside real pricing
     for them -- see `scheduler/picks.py`) fall through to the generic `Over 2.5`/`Under 2.5`
-    formatting rather than the dict, since there's one line per goal threshold, not a fixed set."""
+    formatting rather than the dict, since there's one line per goal threshold, not a fixed set.
+    Handicap lines (added the same day, per your "go further with all the bets it analyses"
+    request) format as the team's own name plus its signed line, e.g. "Arsenal -0.5" -- the
+    standard Asian-handicap display convention, same signed format `ingestion/odds_api.py` stores
+    and `ingestion/event_linking.outcome_name` resolves."""
     labels = {
         "home_win": f"{home_team} to win", "draw": "Draw", "away_win": f"{away_team} to win",
         "btts_yes": "Both teams to score: Yes", "btts_no": "Both teams to score: No",
@@ -49,6 +53,15 @@ def market_label(market: str, home_team: str, away_team: str) -> str:
     if market.startswith("over_") or market.startswith("under_"):
         side, _, line = market.partition("_")
         return f"{side.capitalize()} {line} goals"
+    if market.startswith("home_handicap_") or market.startswith("away_handicap_"):
+        is_home = market.startswith("home_handicap_")
+        prefix_len = len("home_handicap_") if is_home else len("away_handicap_")
+        try:
+            line = float(market[prefix_len:])
+        except ValueError:
+            return market
+        team = home_team if is_home else away_team
+        return f"{team} {line:+g}"
     return market
 
 
@@ -110,10 +123,18 @@ def format_match_embed(
         f"_from: {', '.join(prediction.models_combined)}_"
     )
 
+    # Handicap (added 2026-12-08, per your "go further with all the bets it analyses" request):
+    # always shown from the home team's giving-goals side, same convention as "Goals" always
+    # showing "Over" -- the away side's probability is just 1 minus this, per line.
+    handicap_field = "\n".join(
+        f"{home_team} {-line:+g}  `{sides['home']*100:.0f}%`"
+        for line, sides in sorted(prediction.handicap.items())
+    )
     fields = [
         {"name": "\U0001f4ca Match Result", "value": result_field, "inline": True},
         {"name": "\U0001f945 Goals", "value": goals_field, "inline": True},
         {"name": "\U0001f3af Likely Scores", "value": scores_field, "inline": True},
+        {"name": "⚖️ Handicap", "value": handicap_field, "inline": True},
     ]
     # Corners (added 2026-12-08): display-only, and None whenever there isn't enough REAL corner
     # history yet (see models/baselines/football_corners.py's own docstring for why that's most

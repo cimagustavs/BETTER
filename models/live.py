@@ -4,9 +4,9 @@ so there is exactly one place that turns "the champion models, right now" into a
 of each caller re-deriving it slightly differently.
 
 Only 1X2 is ever combined across models: `football_poisson_elo.match_probabilities` is the only
-baseline with over/under, BTTS, and scorelines at all (`football_logreg` only ever produced 1X2,
-see its own module docstring) -- so those extra markets are reported honestly as "from the
-poisson_elo model alone," never silently presented as if two models agreed on them.
+baseline with over/under, BTTS, Asian handicap, and scorelines at all (`football_logreg` only ever
+produced 1X2, see its own module docstring) -- so those extra markets are reported honestly as
+"from the poisson_elo model alone," never silently presented as if two models agreed on them.
 
 Both models are read as whatever is currently CHAMPION in the registry (models/registry.py), with
 their FROZEN promoted parameters -- never a fresh fit here, for the same reason
@@ -47,6 +47,12 @@ class LivePrediction:
     over_under: dict[float, dict[str, float]]  # from poisson_elo alone -- see module docstring
     btts_yes: float                            # from poisson_elo alone
     top_scorelines: list[tuple[tuple[int, int], float]]  # from poisson_elo alone
+    # Asian handicap, half-goal lines only (added 2026-12-08, per your "go further with all the
+    # bets it analyses" request) -- from poisson_elo alone, same as over_under/btts_yes above.
+    # {line: {"home": p, "away": p}}; see football_poisson_elo.HANDICAP_LINES for which lines and
+    # why only half-goal ones. Never None: it's derived from the same scoreline grid as
+    # over_under, which the poisson_elo champion always produces.
+    handicap: dict[float, dict[str, float]]
     # Added 2026-12-08, display-only (never priced -- see models/baselines/football_corners.py's
     # own docstring): None until enough matches with REAL corner counts have been ingested, which
     # is most of the time right now since this can only ever populate going forward.
@@ -111,5 +117,6 @@ def predict_live_match(
         over_under=poisson_pred["over_under"],
         btts_yes=poisson_pred["btts_yes"],
         top_scorelines=poisson_pred["top_scorelines"],
+        handicap=poisson_pred["handicap"],
         corners_over_under=corners_prediction["over_under"] if corners_prediction else None,
     )

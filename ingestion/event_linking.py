@@ -9,8 +9,10 @@ Linking itself (`find_event_id`) only ever looks at "h2h" rows: it's the one mar
 outcomes carry team names at all, so it's the only one that can identify WHICH odds-api event a
 fixture matches. Once an event_id is known, `outcome_name`/`odds_market_key` below resolve a
 specific Pick market (including totals/btts, added 2026-12-08 per your "every single bet
-analysed" request) to the right odds_history row -- shared by `models/ev.py` (current best price)
-and `scheduler/settlement.py` (closing price) so the two never drift apart on vocabulary.
+analysed" request, and Asian handicap/spreads, added the same day per your "go further with all
+the bets it analyses" request) to the right odds_history row -- shared by `models/ev.py` (current
+best price) and `scheduler/settlement.py` (closing price) so the two never drift apart on
+vocabulary.
 
 This exists for Phase 4's settlement/CLV capture (scheduler/settlement.py): a Pick is created
 against a Fixture, but its closing price lives in odds_history keyed by the Odds-API's own id.
@@ -58,16 +60,20 @@ def _resolve(name: str, normalized_candidates: dict[str, str]) -> str | None:
 
 def odds_market_key(pick_market: str) -> str | None:
     """Which `OddsHistory.market` group a Pick's specific market lives under -- "h2h" for the
-    three 1X2 outcomes, "totals" for any over/under line, "btts" for both-teams-to-score. None for
-    a market odds_history has no concept of at all (e.g. asian handicap/spreads -- not ingested,
-    deliberately out of scope for this pass per your "both" answer: over/under + BTTS now, spreads
-    as a separate later build)."""
+    three 1X2 outcomes, "totals" for any over/under line, "btts" for both-teams-to-score, "spreads"
+    (added 2026-12-08, per your "go further with all the bets it analyses" request) for an Asian
+    handicap line, home or away side. `(unverified)`: "spreads" is The Odds API's own documented
+    market key for a point-spread/handicap market across every sport it covers, including soccer
+    -- not confirmed against a live response in this session. None for a market odds_history still
+    has no concept of at all."""
     if pick_market in ("home_win", "draw", "away_win"):
         return "h2h"
     if pick_market in ("btts_yes", "btts_no"):
         return "btts"
     if pick_market.startswith("over_") or pick_market.startswith("under_"):
         return "totals"
+    if pick_market.startswith("home_handicap_") or pick_market.startswith("away_handicap_"):
+        return "spreads"
     return None
 
 
@@ -79,7 +85,10 @@ def outcome_name(pick_market: str, home_name: str, away_name: str) -> str | None
 
     "totals" lines are stored as "Over 2.5"/"Under 2.5" (`ingestion/odds_api.py` builds this from
     The Odds API's own "name" + "point" fields, same `:g` formatting used here so "over_2.5"'s line
-    round-trips to the exact string stored); "btts" as plain "Yes"/"No"."""
+    round-trips to the exact string stored); "btts" as plain "Yes"/"No"; "spreads" as the team's
+    own name plus its SIGNED line, e.g. "Arsenal -0.5"/"Chelsea +0.5" (`:+g` so the home/away split
+    at the same magnitude never collides -- see `ingestion/odds_api.py` for the matching ingest
+    side)."""
     h2h = {"home_win": home_name, "draw": "Draw", "away_win": away_name}
     if pick_market in h2h:
         return h2h[pick_market]
@@ -94,6 +103,13 @@ def outcome_name(pick_market: str, home_name: str, away_name: str) -> str | None
         except ValueError:
             return None
         return f"{side.capitalize()} {line_value:g}"
+    if pick_market.startswith("home_handicap_") or pick_market.startswith("away_handicap_"):
+        side, team = ("home_handicap_", home_name) if pick_market.startswith("home_handicap_") else ("away_handicap_", away_name)
+        try:
+            line_value = float(pick_market[len(side):])
+        except ValueError:
+            return None
+        return f"{team} {line_value:+g}"
     return None
 
 
