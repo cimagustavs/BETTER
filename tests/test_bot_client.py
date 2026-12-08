@@ -3,7 +3,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from db.models import Fixture, Pick, Settlement
-from bot.client import _unposted_picks, build_bot, post_due_picks, post_weekly_recap
+from bot.client import _unposted_picks, build_bot, ensure_rules_posted, post_due_picks, post_weekly_recap
 
 SPORT = "football"
 KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
@@ -42,8 +42,8 @@ class _FakeChannel:
         self.sent_kwargs = []
         self._next_id = 1000
 
-    async def send(self, *, embed, **kwargs):
-        self.sent.append(embed)
+    async def send(self, *, embed=None, embeds=None, **kwargs):
+        self.sent.append(embed if embed is not None else embeds)
         self.sent_kwargs.append(kwargs)
         self._next_id += 1
         return _FakeMessage(self._next_id)
@@ -52,6 +52,7 @@ class _FakeChannel:
 class _FakeBot:
     def __init__(self, channel):
         self._channel = channel
+        self.rules_view = "fake-rules-view"
 
     def get_channel(self, channel_id):
         return self._channel
@@ -154,3 +155,39 @@ def test_build_bot_constructs_without_connecting():
     bot = build_bot()
     assert bot.intents.guilds is True
     assert bot.intents.members is True
+
+
+def test_ensure_rules_posted_sends_both_embeds_and_marks_posted(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", "789")
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", str(tmp_path / "rules_state.json"))
+    channel = _FakeChannel()
+    bot = _FakeBot(channel)
+
+    posted = asyncio.run(ensure_rules_posted(bot))
+
+    assert posted is True
+    assert len(channel.sent) == 1
+    assert len(channel.sent[0]) == 2  # English embed, then Latvian
+    assert channel.sent_kwargs[0]["view"] is bot.rules_view
+    # a second call must not re-post -- rules_state.json now says "posted"
+    posted2 = asyncio.run(ensure_rules_posted(bot))
+    assert posted2 is False
+    assert len(channel.sent) == 1
+
+
+def test_ensure_rules_posted_is_a_noop_without_a_configured_channel(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", None)
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", str(tmp_path / "rules_state.json"))
+
+    posted = asyncio.run(ensure_rules_posted(_FakeBot(_FakeChannel())))
+
+    assert posted is False
+
+
+def test_ensure_rules_posted_is_a_noop_when_the_channel_is_not_cached(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", "789")
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", str(tmp_path / "rules_state.json"))
+
+    posted = asyncio.run(ensure_rules_posted(_FakeBot(None)))
+
+    assert posted is False

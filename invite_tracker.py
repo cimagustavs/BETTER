@@ -8,6 +8,11 @@ map (the invite-diff trick that attributes a join only works at join time, not o
 reward already granted is never clawed back if the count later dips below threshold — only
 future reward eligibility depends on the live count.
 
+Also posts (once, ever) a rules+basic-info message with a persistent "I Agree" button
+(`bot/rules.py`, shared with `bot/client.py`) to `RULES_CHANNEL_ID` -- added 2026-12-08, per your
+request, REPLACING an earlier version of this file that granted `COMMUNITY_ROLE_ID` automatically
+on join. That role is now granted only when a member clicks the button, never on join itself.
+
 Requires the privileged Server Members intent (enable it in the Discord Developer Portal).
 Runs on its own gateway connection; the betting poller runs in a separate thread.
 """
@@ -16,13 +21,25 @@ import json
 
 import discord
 
+from bot.rules import RulesAgreeView, build_rules_embeds, load_rules_state, save_rules_state
+
 GUILD_ID = int(os.environ["GUILD_ID"])
 INVITE_REWARD_ROLE_ID = int(os.environ["INVITE_REWARD_ROLE_ID"])
 INVITE_THRESHOLD = int(os.environ.get("INVITE_THRESHOLD", "5"))
 ANNOUNCE_CHANNEL_ID = os.environ.get("INVITE_ANNOUNCE_CHANNEL_ID")  # optional
+# Community role (added 2026-12-08, per your request): granted via the rules-agreement gate below
+# (bot/rules.py's "I Agree" button) rather than automatically on join -- independent of the
+# invite-attribution/reward logic below, which only ever rewards the INVITER once they hit
+# INVITE_THRESHOLD. Optional: unset means the "I Agree" button just tells the clicker it isn't
+# configured yet.
+COMMUNITY_ROLE_ID = int(os.environ["COMMUNITY_ROLE_ID"]) if os.environ.get("COMMUNITY_ROLE_ID") else None
+# Channel the rules+button message is auto-posted to, once, ever (state tracked in
+# rules_state.json below). Optional: unset means no rules message is posted.
+RULES_CHANNEL_ID = os.environ.get("RULES_CHANNEL_ID")
 
 STATE_DIR = os.environ.get("STATE_DIR", "/data")
 INVITE_STATE_PATH = os.path.join(STATE_DIR, "invites.json")
+RULES_STATE_PATH = os.path.join(STATE_DIR, "rules_state.json")
 
 
 def _load_state():
@@ -60,6 +77,7 @@ def run_invite_bot(token):
     state = _load_state()
     counts = state["counts"]       # inviter_id (str) -> retained invite count
     invitees = state["invitees"]   # invitee_id (str) -> inviter_id credited for them
+    rules_view = RulesAgreeView(COMMUNITY_ROLE_ID)
 
     async def refresh_cache(guild):
         try:
@@ -69,13 +87,39 @@ def run_invite_bot(token):
         except discord.Forbidden:
             print("[invites] missing Manage Server permission to read invites")
 
+    async def ensure_rules_posted():
+        """Posts the rules+button message to RULES_CHANNEL_ID exactly once, ever -- tracked in
+        rules_state.json so a restart never re-posts it."""
+        if not RULES_CHANNEL_ID:
+            return
+        if load_rules_state(RULES_STATE_PATH).get("posted"):
+            return
+        channel = client.get_channel(int(RULES_CHANNEL_ID))
+        if channel is None:
+            return
+        english, latvian = build_rules_embeds()
+        try:
+            message = await channel.send(
+                embeds=[discord.Embed.from_dict(english), discord.Embed.from_dict(latvian)],
+                view=rules_view,
+            )
+        except discord.Forbidden:
+            print("[invites] missing permission to post rules message")
+            return
+        save_rules_state(
+            {"posted": True, "channel_id": RULES_CHANNEL_ID, "message_id": message.id}, RULES_STATE_PATH,
+        )
+
     @client.event
     async def on_ready():
         guild = client.get_guild(GUILD_ID)
         if guild:
             await refresh_cache(guild)
+        client.add_view(rules_view)  # re-register on every start so old clicks keep working
+        await ensure_rules_posted()
         print(f"[invites] tracker online as {client.user} — {len(cache)} invites cached, "
-              f"reward at {INVITE_THRESHOLD} -> role {INVITE_REWARD_ROLE_ID}")
+              f"reward at {INVITE_THRESHOLD} -> role {INVITE_REWARD_ROLE_ID}, "
+              f"rules gate -> role {COMMUNITY_ROLE_ID}")
 
     @client.event
     async def on_invite_create(invite):
@@ -89,6 +133,7 @@ def run_invite_bot(token):
     async def on_member_join(member):
         if member.guild.id != GUILD_ID or member.bot:
             return
+
         try:
             current = await member.guild.invites()
         except discord.Forbidden:

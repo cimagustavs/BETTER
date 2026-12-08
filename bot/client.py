@@ -35,6 +35,7 @@ from bot.invites import (
     record_leave, refreshed_cache, reward_earned, save_state,
 )
 from bot.recap import build_recap, render_chart
+from bot.rules import RulesAgreeView, build_rules_embeds, load_rules_state, save_rules_state
 from db.models import Fixture, Pick
 from db.session import get_session
 from logging_setup import get_logger
@@ -43,10 +44,19 @@ logger = get_logger(__name__)
 
 GUILD_ID = int(os.environ["GUILD_ID"]) if os.environ.get("GUILD_ID") else None
 INVITE_REWARD_ROLE_ID = int(os.environ["INVITE_REWARD_ROLE_ID"]) if os.environ.get("INVITE_REWARD_ROLE_ID") else None
+# Community role (updated 2026-12-08, per your request, mirrored from invite_tracker.py): granted
+# via the rules-agreement gate below (bot/rules.py's "I Agree" button), not automatically on join
+# -- independent of invite attribution/reward below. Optional: unset means the button just tells
+# the clicker it isn't configured yet.
+COMMUNITY_ROLE_ID = int(os.environ["COMMUNITY_ROLE_ID"]) if os.environ.get("COMMUNITY_ROLE_ID") else None
+# Channel the rules+button message is auto-posted to, once, ever (state tracked in
+# rules_state.json below). Optional: unset means no rules message is posted.
+RULES_CHANNEL_ID = os.environ.get("RULES_CHANNEL_ID")
 INVITE_THRESHOLD = int(os.environ.get("INVITE_THRESHOLD", str(DEFAULT_INVITE_THRESHOLD)))
 INVITE_ANNOUNCE_CHANNEL_ID = os.environ.get("INVITE_ANNOUNCE_CHANNEL_ID")
 STATE_DIR = os.environ.get("STATE_DIR", "/data")
 INVITE_STATE_PATH = os.path.join(STATE_DIR, "invites.json")
+RULES_STATE_PATH = os.path.join(STATE_DIR, "rules_state.json")
 
 PICKS_CHANNEL_ID = os.environ.get("PICKS_CHANNEL_ID")
 PICK_POST_INTERVAL_SECONDS = int(os.environ.get("PICK_POST_INTERVAL_SECONDS", "60"))
@@ -125,6 +135,35 @@ async def post_weekly_recap(bot, db: Session) -> bool:
     return True
 
 
+async def ensure_rules_posted(bot) -> bool:
+    """Posts the rules+button message to `RULES_CHANNEL_ID` exactly once, ever -- tracked in
+    rules_state.json so a restart never re-posts it. Returns whether it actually posted -- False
+    is the normal "no channel configured, channel not cached yet, or already posted" outcome,
+    never an error."""
+    if not RULES_CHANNEL_ID:
+        return False
+    if load_rules_state(RULES_STATE_PATH).get("posted"):
+        return False
+    channel = bot.get_channel(int(RULES_CHANNEL_ID))
+    if channel is None:
+        logger.warning("RULES_CHANNEL_ID not found/not cached", extra={"fields": {"channel_id": RULES_CHANNEL_ID}})
+        return False
+
+    english, latvian = build_rules_embeds()
+    try:
+        message = await channel.send(
+            embeds=[discord.Embed.from_dict(english), discord.Embed.from_dict(latvian)],
+            view=bot.rules_view,
+        )
+    except discord.Forbidden:
+        logger.warning("missing permission to post rules message", extra={"fields": {}})
+        return False
+    save_rules_state(
+        {"posted": True, "channel_id": RULES_CHANNEL_ID, "message_id": message.id}, RULES_STATE_PATH,
+    )
+    return True
+
+
 def _snapshot_invites(invites) -> list[InviteSnapshot]:
     return [
         InviteSnapshot(
@@ -145,6 +184,7 @@ class BetterBot(commands.Bot):
         for extension in COMMAND_EXTENSIONS:
             await self.load_extension(extension)
         await self.tree.sync()
+        self.add_view(self.rules_view)  # re-register so clicks on an already-posted message keep working
 
 
 def build_bot() -> commands.Bot:
@@ -159,6 +199,7 @@ def build_bot() -> commands.Bot:
     bot.invite_cache = {}
     bot.invite_state = load_state(INVITE_STATE_PATH)
     bot.last_recap_date = None
+    bot.rules_view = RulesAgreeView(COMMUNITY_ROLE_ID)
 
     @tasks.loop(seconds=PICK_POST_INTERVAL_SECONDS)
     async def post_due_picks_loop():
@@ -195,6 +236,7 @@ def build_bot() -> commands.Bot:
             post_due_picks_loop.start()
         if not weekly_recap_loop.is_running():
             weekly_recap_loop.start()
+        await ensure_rules_posted(bot)
         logger.info(
             "bot ready",
             extra={"fields": {"user": str(bot.user), "invites_cached": len(bot.invite_cache)}},
@@ -212,6 +254,7 @@ def build_bot() -> commands.Bot:
     async def on_member_join(member):
         if GUILD_ID is None or member.guild.id != GUILD_ID or member.bot:
             return
+
         try:
             current = await member.guild.invites()
         except discord.Forbidden:
