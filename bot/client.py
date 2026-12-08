@@ -35,7 +35,10 @@ from bot.invites import (
     record_leave, refreshed_cache, reward_earned, save_state,
 )
 from bot.recap import build_recap, render_chart
-from bot.rules import RulesAgreeView, build_rules_embeds, load_rules_state, save_rules_state
+from bot.rules import (
+    RULES_AGREE_EMOJI, agree_outcome, build_rules_embeds, is_agree_reaction, load_rules_state,
+    save_rules_state,
+)
 from db.models import Fixture, Pick
 from db.session import get_session
 from logging_setup import get_logger
@@ -45,11 +48,11 @@ logger = get_logger(__name__)
 GUILD_ID = int(os.environ["GUILD_ID"]) if os.environ.get("GUILD_ID") else None
 INVITE_REWARD_ROLE_ID = int(os.environ["INVITE_REWARD_ROLE_ID"]) if os.environ.get("INVITE_REWARD_ROLE_ID") else None
 # Community role (updated 2026-12-08, per your request, mirrored from invite_tracker.py): granted
-# via the rules-agreement gate below (bot/rules.py's "I Agree" button), not automatically on join
-# -- independent of invite attribution/reward below. Optional: unset means the button just tells
-# the clicker it isn't configured yet.
+# via the rules-agreement gate below (bot/rules.py's reaction on the rules message), not
+# automatically on join -- independent of invite attribution/reward below. Optional: unset means
+# reacting is a no-op.
 COMMUNITY_ROLE_ID = int(os.environ["COMMUNITY_ROLE_ID"]) if os.environ.get("COMMUNITY_ROLE_ID") else None
-# Channel the rules+button message is auto-posted to, once, ever (state tracked in
+# Channel the rules+reaction message is auto-posted to, once, ever (state tracked in
 # rules_state.json below). Optional: unset means no rules message is posted.
 RULES_CHANNEL_ID = os.environ.get("RULES_CHANNEL_ID")
 INVITE_THRESHOLD = int(os.environ.get("INVITE_THRESHOLD", str(DEFAULT_INVITE_THRESHOLD)))
@@ -136,13 +139,17 @@ async def post_weekly_recap(bot, db: Session) -> bool:
 
 
 async def ensure_rules_posted(bot) -> bool:
-    """Posts the rules+button message to `RULES_CHANNEL_ID` exactly once, ever -- tracked in
-    rules_state.json so a restart never re-posts it. Returns whether it actually posted -- False
-    is the normal "no channel configured, channel not cached yet, or already posted" outcome,
-    never an error."""
+    """Posts the rules+reaction message to `RULES_CHANNEL_ID` exactly once, ever -- tracked in
+    rules_state.json so a restart never re-posts it. The "mechanism" check is a one-time
+    migration: older state from the button-era gate lacks it, so the first run after that change
+    posts a fresh reaction-based message rather than treating the old one as current (the old
+    message's button no longer does anything -- delete it manually in Discord once the new
+    message is up). Returns whether it actually posted -- False is the normal "no channel
+    configured, channel not cached yet, or already posted" outcome, never an error."""
     if not RULES_CHANNEL_ID:
         return False
-    if load_rules_state(RULES_STATE_PATH).get("posted"):
+    existing = load_rules_state(RULES_STATE_PATH)
+    if existing.get("posted") and existing.get("mechanism") == "reaction":
         return False
     channel = bot.get_channel(int(RULES_CHANNEL_ID))
     if channel is None:
@@ -153,13 +160,17 @@ async def ensure_rules_posted(bot) -> bool:
     try:
         message = await channel.send(
             embeds=[discord.Embed.from_dict(english), discord.Embed.from_dict(latvian)],
-            view=bot.rules_view,
         )
+        await message.add_reaction(RULES_AGREE_EMOJI)
     except discord.Forbidden:
-        logger.warning("missing permission to post rules message", extra={"fields": {}})
+        logger.warning("missing permission to post rules message / add its reaction", extra={"fields": {}})
         return False
     save_rules_state(
-        {"posted": True, "channel_id": RULES_CHANNEL_ID, "message_id": message.id}, RULES_STATE_PATH,
+        {
+            "posted": True, "mechanism": "reaction",
+            "channel_id": RULES_CHANNEL_ID, "message_id": message.id,
+        },
+        RULES_STATE_PATH,
     )
     return True
 
@@ -184,7 +195,6 @@ class BetterBot(commands.Bot):
         for extension in COMMAND_EXTENSIONS:
             await self.load_extension(extension)
         await self.tree.sync()
-        self.add_view(self.rules_view)  # re-register so clicks on an already-posted message keep working
 
 
 def build_bot() -> commands.Bot:
@@ -194,12 +204,12 @@ def build_bot() -> commands.Bot:
     intents = discord.Intents.none()
     intents.guilds = True
     intents.members = True  # privileged -- enable "Server Members Intent" in the dev portal
+    intents.reactions = True  # needed for on_raw_reaction_add below; not privileged
 
     bot = BetterBot(command_prefix="!", intents=intents)  # prefix unused: app commands only
     bot.invite_cache = {}
     bot.invite_state = load_state(INVITE_STATE_PATH)
     bot.last_recap_date = None
-    bot.rules_view = RulesAgreeView(COMMUNITY_ROLE_ID)
 
     @tasks.loop(seconds=PICK_POST_INTERVAL_SECONDS)
     async def post_due_picks_loop():
@@ -241,6 +251,32 @@ def build_bot() -> commands.Bot:
             "bot ready",
             extra={"fields": {"user": str(bot.user), "invites_cached": len(bot.invite_cache)}},
         )
+
+    @bot.event
+    async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+        if GUILD_ID is None or payload.guild_id != GUILD_ID:
+            return
+        rules_message_id = load_rules_state(RULES_STATE_PATH).get("message_id")
+        is_bot = payload.member.bot if payload.member else True
+        if not is_agree_reaction(payload.message_id, rules_message_id, str(payload.emoji), is_bot):
+            return
+        guild = bot.get_guild(GUILD_ID)
+        if guild is None:
+            return
+        member = payload.member or guild.get_member(payload.user_id)
+        if member is None:
+            return
+        role = guild.get_role(COMMUNITY_ROLE_ID) if COMMUNITY_ROLE_ID else None
+        already_has_role = bool(role and role in member.roles)
+        if agree_outcome(role is not None, already_has_role) != "granted":
+            return
+        try:
+            await member.add_roles(role, reason="Agreed to community rules (reaction)")
+            logger.info("granted community role via rules reaction", extra={"fields": {"member": str(member)}})
+        except discord.Forbidden:
+            logger.warning(
+                "missing permission/role hierarchy to assign community role", extra={"fields": {}},
+            )
 
     @bot.event
     async def on_invite_create(invite):

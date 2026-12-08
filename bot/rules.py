@@ -1,12 +1,18 @@
-"""The rules-agreement gate: a persistent "I Agree" button on a posted embed (English first, then
-Latvian) that grants the community role once a member clicks it -- added 2026-12-08, per your
-request, REPLACING the previous behavior (both `invite_tracker.py` and `bot/client.py` used to
-grant `COMMUNITY_ROLE_ID` unconditionally on join; neither does that anymore).
+"""The rules-agreement gate: react with an emoji on a posted embed (English first, then Latvian)
+to get the community role -- added 2026-12-08, per your request, REPLACING the "I Agree" button
+version from earlier the same day. Switched from a button to a reaction because button clicks are
+Discord *interactions*, which must be acknowledged within a hard 3-second deadline or the click
+shows a (sometimes misleading) failure to the member -- two separate bugs in that deadline's
+handling were found and fixed in production and the exact same symptom still recurred, which
+pointed at something more fundamental than either fix addressed. A raw reaction add
+(`on_raw_reaction_add`) is a plain gateway event with no acknowledgment deadline at all: there is
+nothing to time out, nothing to defer, and nothing that can show the member a transient failure
+for something that actually worked.
 
 Shared by both `invite_tracker.py` (the live gateway client `signal_bot.py` actually runs) and
-`bot/client.py` (the new, not-yet-cut-over pipeline) so the wording, the button, and the click
-logic can't drift between the two -- each file only wires its own `on_ready`/`setup_hook`
-(fetching its own configured channel, loading its own state file).
+`bot/client.py` (the new, not-yet-cut-over pipeline) so the wording and the grant logic can't
+drift between the two -- each file only wires its own `on_ready`/`setup_hook` (fetching its own
+configured channel, loading its own state file, registering its own `on_raw_reaction_add`).
 
 The embed content below is a DRAFT template, not your exact wording -- you asked for a generic
 starting point to edit, not for your server's real rules. Review and adjust the numbered rules
@@ -17,20 +23,26 @@ from __future__ import annotations
 import json
 import os
 
-import discord
-
-RULES_BUTTON_CUSTOM_ID = "rules_agree_button"
+RULES_AGREE_EMOJI = "✅"
 
 
 def agree_outcome(role_exists: bool, already_has_role: bool) -> str:
-    """One of "no_role_configured", "already_member", "granted" -- the three outcomes an "I Agree"
-    click can have. Pulled out of the button callback so it's testable without a live
-    discord.Interaction."""
+    """One of "no_role_configured", "already_member", "granted" -- the three outcomes a reaction
+    can lead to. Pulled out so it's testable without any live discord objects."""
     if not role_exists:
         return "no_role_configured"
     if already_has_role:
         return "already_member"
     return "granted"
+
+
+def is_agree_reaction(message_id: int, rules_message_id: int | None, emoji: str, is_bot: bool) -> bool:
+    """True if a raw reaction-add event is a real agreement: on the rules message specifically
+    (not some other message the bot happens to be in), the right emoji, from a real member --
+    never the bot's own reaction on the message (added once, at post time, as the one-tap target)."""
+    if is_bot or rules_message_id is None or message_id != rules_message_id:
+        return False
+    return emoji == RULES_AGREE_EMOJI
 
 
 # Reuses the exact responsible-gambling wording from bot/formatting.py's DISCLAIMER (shown on
@@ -68,7 +80,7 @@ def build_rules_embeds() -> tuple[dict, dict]:
             "and Gold tiers. Every tip comes from a model's calculated probability — never a "
             "guarantee.\n\n"
             f"⚠️ {_DISCLAIMER_EN}\n\n"
-            "Click **I Agree** below to confirm you've read this and get access."
+            "React with ✅ below to confirm you've read this and get access."
         ),
     }
     latvian = {
@@ -89,7 +101,7 @@ def build_rules_embeds() -> tuple[dict, dict]:
             "Free, Silver un Gold līmeņos. Katrs padoms balstās uz modeļa aprēķināto "
             "varbūtību — tā nekad nav garantija.\n\n"
             f"⚠️ {_DISCLAIMER_LV}\n\n"
-            "Nospiediet **Piekrītu** zemāk, lai apstiprinātu, ka esat izlasījis šo, un "
+            "Reaģējiet ar ✅ zemāk, lai apstiprinātu, ka esat izlasījis šo, un "
             "iegūtu piekļuvi."
         ),
     }
@@ -112,68 +124,3 @@ def save_rules_state(state: dict, path: str) -> None:
     with open(tmp, "w") as f:
         json.dump(state, f)
     os.replace(tmp, path)
-
-
-class RulesAgreeView(discord.ui.View):
-    """Persistent (`timeout=None` + a fixed `custom_id`) -- must be re-registered via
-    `client.add_view(...)`/`bot.add_view(...)` on every process start so clicks on an
-    already-posted message keep working after a restart, discord.py's documented pattern for a
-    button that has to outlive a single bot session."""
-
-    def __init__(self, community_role_id: int | None):
-        super().__init__(timeout=None)
-        self.community_role_id = community_role_id
-
-    @discord.ui.button(
-        label="✅ I Agree / Piekrītu", style=discord.ButtonStyle.success,
-        custom_id=RULES_BUTTON_CUSTOM_ID,
-    )
-    async def agree(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        # Deferred FIRST, before add_roles below -- that's a real Discord API round-trip, and
-        # acking only after it completes (the original bug here) means any slip past Discord's
-        # 3-second interaction deadline (cold start, rate limit, a slow network tick) times the
-        # click out with zero feedback: "The application didn't respond in time", no exception
-        # raised on our side to even catch. Deferring immediately removes that deadline (up to 15
-        # minutes to followup.send after), independent of how slow add_roles turns out to be.
-        #
-        # thinking=True matters here and is easy to miss: for a component (button) interaction,
-        # discord.py's defer() silently drops `ephemeral` unless `thinking=True` is also passed --
-        # without it, the ack is a "deferred_message_update" (edit the original message in place),
-        # which this code never fulfills (it only ever calls followup.send, never
-        # edit_original_response). Discord's client then shows "This interaction failed" even
-        # though a followup message did go out, because the implied "I'll edit this message"
-        # contract was never kept. thinking=True switches the ack to "I'm sending a new ephemeral
-        # message", which followup.send actually fulfills.
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
-        role = (
-            interaction.guild.get_role(self.community_role_id)
-            if self.community_role_id and interaction.guild else None
-        )
-        already_has_role = bool(role and role in interaction.user.roles)
-        outcome = agree_outcome(role is not None, already_has_role)
-
-        if outcome == "no_role_configured":
-            await interaction.followup.send(
-                "The community role isn't configured yet — let an admin know.", ephemeral=True,
-            )
-            return
-        if outcome == "already_member":
-            await interaction.followup.send("You already have access. ✅", ephemeral=True)
-            return
-        try:
-            await interaction.user.add_roles(role, reason="Agreed to community rules")
-            await interaction.followup.send(
-                "✅ Welcome! You now have access to the community.", ephemeral=True,
-            )
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "I couldn't grant the role — missing permission. Let an admin know.", ephemeral=True,
-            )
-        except Exception as e:
-            # Last-resort net: whatever else goes wrong, the member still gets SOME feedback
-            # instead of the silent timeout this whole fix is about.
-            print(f"[rules] unexpected error granting community role: {e}")
-            await interaction.followup.send(
-                "Something went wrong granting the role — let an admin know.", ephemeral=True,
-            )

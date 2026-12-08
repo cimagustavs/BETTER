@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from db.models import Fixture, Pick, Settlement
 from bot.client import _unposted_picks, build_bot, ensure_rules_posted, post_due_picks, post_weekly_recap
+from bot.rules import RULES_AGREE_EMOJI
 
 SPORT = "football"
 KICKOFF = datetime(2026, 1, 10, 15, 0, tzinfo=timezone.utc)
@@ -34,25 +35,31 @@ def _pick(db, event_id="fd-1", market="home_win", discord_message_id=None):
 class _FakeMessage:
     def __init__(self, message_id):
         self.id = message_id
+        self.reactions_added = []
+
+    async def add_reaction(self, emoji):
+        self.reactions_added.append(emoji)
 
 
 class _FakeChannel:
     def __init__(self):
         self.sent = []
         self.sent_kwargs = []
+        self.sent_messages = []
         self._next_id = 1000
 
     async def send(self, *, embed=None, embeds=None, **kwargs):
         self.sent.append(embed if embed is not None else embeds)
         self.sent_kwargs.append(kwargs)
         self._next_id += 1
-        return _FakeMessage(self._next_id)
+        message = _FakeMessage(self._next_id)
+        self.sent_messages.append(message)
+        return message
 
 
 class _FakeBot:
     def __init__(self, channel):
         self._channel = channel
-        self.rules_view = "fake-rules-view"
 
     def get_channel(self, channel_id):
         return self._channel
@@ -155,6 +162,7 @@ def test_build_bot_constructs_without_connecting():
     bot = build_bot()
     assert bot.intents.guilds is True
     assert bot.intents.members is True
+    assert bot.intents.reactions is True
 
 
 def test_ensure_rules_posted_sends_both_embeds_and_marks_posted(tmp_path, monkeypatch):
@@ -168,10 +176,29 @@ def test_ensure_rules_posted_sends_both_embeds_and_marks_posted(tmp_path, monkey
     assert posted is True
     assert len(channel.sent) == 1
     assert len(channel.sent[0]) == 2  # English embed, then Latvian
-    assert channel.sent_kwargs[0]["view"] is bot.rules_view
-    # a second call must not re-post -- rules_state.json now says "posted"
+    assert "view" not in channel.sent_kwargs[0]
+    assert channel.sent_messages[0].reactions_added == [RULES_AGREE_EMOJI]
+    # a second call must not re-post -- rules_state.json now says "posted" + "mechanism": "reaction"
     posted2 = asyncio.run(ensure_rules_posted(bot))
     assert posted2 is False
+    assert len(channel.sent) == 1
+
+
+def test_ensure_rules_posted_reposts_once_over_old_button_era_state(tmp_path, monkeypatch):
+    # Old state from the button-era gate has "posted": True but no "mechanism" -- the first run
+    # after the reaction pivot must treat that as "not yet posted with the new mechanism" and
+    # post a fresh reaction-based message rather than skipping forever.
+    from bot.rules import save_rules_state
+
+    state_path = str(tmp_path / "rules_state.json")
+    save_rules_state({"posted": True, "channel_id": "789", "message_id": 1}, state_path)
+    monkeypatch.setattr("bot.client.RULES_CHANNEL_ID", "789")
+    monkeypatch.setattr("bot.client.RULES_STATE_PATH", state_path)
+    channel = _FakeChannel()
+
+    posted = asyncio.run(ensure_rules_posted(_FakeBot(channel)))
+
+    assert posted is True
     assert len(channel.sent) == 1
 
 
