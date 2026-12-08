@@ -2,8 +2,10 @@
 "merges today's webhook posting + invite_tracker's gateway client" -- this module is that merge:
 `invite_tracker.py`'s join/leave attribution (logic now in `bot/invites.py`, wired here to real
 events), real channel posting of generated `Pick` rows (`bot/formatting.py`, replacing
-`signal_bot.py`'s webhook posts), and the app-command tree Phase 5's slash commands
-(`bot/commands/*.py`, a later task) register onto via `setup_hook`.
+`signal_bot.py`'s webhook posts), the app-command tree Phase 5's slash commands
+(`bot/commands/*.py`, a later task) register onto via `setup_hook`, and (added 2026-12-08) the
+free/Silver VIP channel-visibility split -- `sync_channel_access`, logic in
+`bot/channel_access.py`.
 
 **This is a NEW process, built ALONGSIDE `signal_bot.py`, not instead of it.** Railway's current
 production worker (`Procfile: worker: python signal_bot.py`) is untouched -- per the standing
@@ -29,6 +31,7 @@ import discord
 from sqlalchemy.orm import Session
 from discord.ext import commands, tasks
 
+from bot.channel_access import access_plan, parse_channel_ids
 from bot.formatting import format_pick_embed, format_recap_embed
 from bot.invites import (
     DEFAULT_INVITE_THRESHOLD, InviteSnapshot, find_new_inviter, load_state, record_join,
@@ -72,6 +75,13 @@ COMMAND_EXTENSIONS = (
 
 RECAP_CHANNEL_ID = os.environ.get("RECAP_CHANNEL_ID")
 RECAP_DAY_OF_WEEK = int(os.environ.get("RECAP_DAY_OF_WEEK", "0"))  # Monday=0, matches datetime.weekday()
+
+# Free/Silver VIP channel-visibility split (added 2026-12-08, per your request -- see
+# bot/channel_access.py's own docstring for the full tier model). Optional: left unset, no
+# channels are touched, same "no-op when unset" convention as every other channel-ID var above.
+SILVER_VIP_ROLE_ID = int(os.environ["SILVER_VIP_ROLE_ID"]) if os.environ.get("SILVER_VIP_ROLE_ID") else None
+FREE_CHANNEL_IDS = parse_channel_ids(os.environ.get("FREE_CHANNEL_IDS"))
+SILVER_CHANNEL_IDS = parse_channel_ids(os.environ.get("SILVER_CHANNEL_IDS"))
 
 
 def _unposted_picks(db: Session) -> list[tuple[Pick, Fixture]]:
@@ -175,6 +185,43 @@ async def ensure_rules_posted(bot) -> bool:
     return True
 
 
+async def sync_channel_access(bot) -> int:
+    """Re-applies the free/silver channel-visibility split (bot/channel_access.py's `access_plan`)
+    on every call. Safe and idempotent to re-run repeatedly -- the same end state each time -- so
+    `on_ready` just calls this on every connect/reconnect rather than needing a one-time guard like
+    `ensure_rules_posted`'s rules_state.json; that also makes it self-healing if a managed channel's
+    permissions were edited by hand in between. Returns how many permission-overwrite calls
+    actually went through -- 0 is the normal "nothing configured yet" outcome, never an error."""
+    if not FREE_CHANNEL_IDS and not SILVER_CHANNEL_IDS:
+        return 0
+    guild = bot.get_guild(GUILD_ID) if GUILD_ID else None
+    if guild is None:
+        return 0
+
+    targets = {
+        "default_role": guild.default_role,
+        "silver_role": guild.get_role(SILVER_VIP_ROLE_ID) if SILVER_VIP_ROLE_ID else None,
+    }
+    n = 0
+    for channel_id, target_key, allow in access_plan(FREE_CHANNEL_IDS, SILVER_CHANNEL_IDS):
+        target = targets[target_key]
+        if target is None:
+            continue
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            logger.warning("channel-access channel not found/not cached", extra={"fields": {"channel_id": channel_id}})
+            continue
+        try:
+            await channel.set_permissions(target, view_channel=allow)
+            n += 1
+        except discord.Forbidden:
+            logger.warning(
+                "missing Manage Channel permission to sync channel access",
+                extra={"fields": {"channel_id": channel_id}},
+            )
+    return n
+
+
 def _snapshot_invites(invites) -> list[InviteSnapshot]:
     return [
         InviteSnapshot(
@@ -247,6 +294,7 @@ def build_bot() -> commands.Bot:
         if not weekly_recap_loop.is_running():
             weekly_recap_loop.start()
         await ensure_rules_posted(bot)
+        await sync_channel_access(bot)
         logger.info(
             "bot ready",
             extra={"fields": {"user": str(bot.user), "invites_cached": len(bot.invite_cache)}},

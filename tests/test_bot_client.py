@@ -3,7 +3,10 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from db.models import Fixture, Pick, Settlement
-from bot.client import _unposted_picks, build_bot, ensure_rules_posted, post_due_picks, post_weekly_recap
+from bot.client import (
+    _unposted_picks, build_bot, ensure_rules_posted, post_due_picks, post_weekly_recap,
+    sync_channel_access,
+)
 from bot.rules import RULES_AGREE_EMOJI
 
 SPORT = "football"
@@ -42,10 +45,12 @@ class _FakeMessage:
 
 
 class _FakeChannel:
-    def __init__(self):
+    def __init__(self, channel_id=None):
+        self.id = channel_id
         self.sent = []
         self.sent_kwargs = []
         self.sent_messages = []
+        self.permissions_set = []  # list of (target, view_channel)
         self._next_id = 1000
 
     async def send(self, *, embed=None, embeds=None, **kwargs):
@@ -56,13 +61,42 @@ class _FakeChannel:
         self.sent_messages.append(message)
         return message
 
+    async def set_permissions(self, target, *, view_channel):
+        self.permissions_set.append((target, view_channel))
+
+
+class _FakeRole:
+    def __init__(self, role_id):
+        self.id = role_id
+
+
+class _FakeGuild:
+    """`channels` maps channel_id -> _FakeChannel; `roles` maps role_id -> _FakeRole. Mirrors just
+    enough of discord.Guild for sync_channel_access -- default_role is a plain sentinel object,
+    the same way discord.py's own `guild.default_role` is a Role, not an int."""
+    default_role = object()
+
+    def __init__(self, channels: dict | None = None, roles: dict | None = None):
+        self._channels = channels or {}
+        self._roles = roles or {}
+
+    def get_channel(self, channel_id):
+        return self._channels.get(channel_id)
+
+    def get_role(self, role_id):
+        return self._roles.get(role_id)
+
 
 class _FakeBot:
-    def __init__(self, channel):
+    def __init__(self, channel=None, guild=None):
         self._channel = channel
+        self._guild = guild
 
     def get_channel(self, channel_id):
         return self._channel
+
+    def get_guild(self, guild_id):
+        return self._guild
 
 
 def test_unposted_picks_excludes_already_posted(db):
@@ -218,3 +252,66 @@ def test_ensure_rules_posted_is_a_noop_when_the_channel_is_not_cached(tmp_path, 
     posted = asyncio.run(ensure_rules_posted(_FakeBot(None)))
 
     assert posted is False
+
+
+def test_sync_channel_access_allows_everyone_on_free_and_splits_silver(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.FREE_CHANNEL_IDS", [111])
+    monkeypatch.setattr("bot.client.SILVER_CHANNEL_IDS", [222])
+    monkeypatch.setattr("bot.client.SILVER_VIP_ROLE_ID", 55)
+    free_channel, silver_channel = _FakeChannel(111), _FakeChannel(222)
+    silver_role = _FakeRole(55)
+    guild = _FakeGuild(channels={111: free_channel, 222: silver_channel}, roles={55: silver_role})
+
+    n = asyncio.run(sync_channel_access(_FakeBot(guild=guild)))
+
+    assert n == 3
+    assert free_channel.permissions_set == [(_FakeGuild.default_role, True)]
+    assert silver_channel.permissions_set == [(_FakeGuild.default_role, False), (silver_role, True)]
+
+
+def test_sync_channel_access_skips_silver_role_action_when_role_not_configured(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.FREE_CHANNEL_IDS", [])
+    monkeypatch.setattr("bot.client.SILVER_CHANNEL_IDS", [222])
+    monkeypatch.setattr("bot.client.SILVER_VIP_ROLE_ID", None)
+    silver_channel = _FakeChannel(222)
+    guild = _FakeGuild(channels={222: silver_channel})
+
+    n = asyncio.run(sync_channel_access(_FakeBot(guild=guild)))
+
+    # only the "deny everyone" half of the plan runs -- "allow silver_role" has no role to target
+    assert n == 1
+    assert silver_channel.permissions_set == [(_FakeGuild.default_role, False)]
+
+
+def test_sync_channel_access_skips_a_channel_that_is_not_cached(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.FREE_CHANNEL_IDS", [111])
+    monkeypatch.setattr("bot.client.SILVER_CHANNEL_IDS", [])
+    monkeypatch.setattr("bot.client.SILVER_VIP_ROLE_ID", None)
+    guild = _FakeGuild(channels={})  # channel 111 not found/not cached
+
+    n = asyncio.run(sync_channel_access(_FakeBot(guild=guild)))
+
+    assert n == 0
+
+
+def test_sync_channel_access_is_a_noop_without_anything_configured(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", 1)
+    monkeypatch.setattr("bot.client.FREE_CHANNEL_IDS", [])
+    monkeypatch.setattr("bot.client.SILVER_CHANNEL_IDS", [])
+
+    n = asyncio.run(sync_channel_access(_FakeBot(guild=_FakeGuild())))
+
+    assert n == 0
+
+
+def test_sync_channel_access_is_a_noop_without_a_guild(monkeypatch):
+    monkeypatch.setattr("bot.client.GUILD_ID", None)
+    monkeypatch.setattr("bot.client.FREE_CHANNEL_IDS", [111])
+    monkeypatch.setattr("bot.client.SILVER_CHANNEL_IDS", [])
+
+    n = asyncio.run(sync_channel_access(_FakeBot(guild=_FakeGuild())))
+
+    assert n == 0
