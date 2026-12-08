@@ -159,6 +159,15 @@ from then on (a 15-minute window instead of 3 seconds); also added a catch-all s
 error still reaches the member as a message instead of another silent timeout. 218 tests passing
 (up from 212), 0 regressions.
 
+**Rules-gate button fix #2 (fixed 2026-12-08, found in your live re-test right after fix #1
+deployed):** the next click failed with a *different*, immediate error -- "This interaction
+failed" -- pointing at `defer()`'s own semantics rather than `add_roles` again. discord.py's
+`ephemeral` argument to `defer()` only applies to a button click when `thinking=True` is also
+passed; without it, the ack means "I'll edit the original message," which this code never does (it
+only ever sends a followup) -- so Discord showed a failure even though a followup message did go
+out. Fixed: `defer(ephemeral=True, thinking=True)`. 219 tests passing (up from 218), 0
+regressions. *(Not yet re-confirmed live -- test again once this redeploys.)*
+
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;
 payment itself is verified manually -- the bot never touches a blockchain -- and `/admin grant_vip`

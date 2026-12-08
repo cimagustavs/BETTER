@@ -78,9 +78,11 @@ class _FakeUser:
 class _FakeResponse:
     def __init__(self):
         self.deferred = False
+        self.defer_kwargs = None
 
-    async def defer(self, ephemeral=False):
+    async def defer(self, ephemeral=False, thinking=False):
         self.deferred = True
+        self.defer_kwargs = {"ephemeral": ephemeral, "thinking": thinking}
 
 
 class _FakeFollowup:
@@ -113,6 +115,16 @@ def test_agree_defers_before_the_slow_add_roles_call():
     interaction = _FakeInteraction(_FakeGuild({42: _FakeRole(42)}), _FakeUser())
     asyncio.run(_click(interaction))
     assert interaction.response.deferred is True
+
+
+def test_agree_defers_with_thinking_true_not_just_ephemeral():
+    # The second bug this guards against: for a component (button) interaction, discord.py's
+    # defer() silently drops `ephemeral` unless `thinking=True` is also passed -- without it, the
+    # ack is a "deferred_message_update" (edit the original message), which this code never
+    # fulfills, and Discord shows "This interaction failed" even though a followup did go out.
+    interaction = _FakeInteraction(_FakeGuild({42: _FakeRole(42)}), _FakeUser())
+    asyncio.run(_click(interaction))
+    assert interaction.response.defer_kwargs == {"ephemeral": True, "thinking": True}
 
 
 def test_agree_grants_the_role_and_sends_a_followup():
