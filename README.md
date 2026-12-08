@@ -138,17 +138,17 @@ correction) that returns `None` -- and is expected to, for a long while -- until
 with real corner data accumulate; no backtest exists yet since there's no historical corner data
 to walk forward over. 201 tests passing (up from 191), 0 regressions.
 
-**Community role via rules-agreement gate (added 2026-12-08, per your request):** set
-`COMMUNITY_ROLE_ID` and `RULES_CHANNEL_ID`, and new members get that role only after clicking
-**I Agree** on a rules + basic-info message (English first, then Latvian) posted once to
-`RULES_CHANNEL_ID` -- never automatically on join. *(Corrects an earlier version of this feature
-that granted the role unconditionally on join; that behavior is fully replaced, not layered on.)*
-Shared logic lives in `bot/rules.py` (the embeds, the persistent button, the state file), imported
-by both `invite_tracker.py` (what `signal_bot.py` actually runs today) and `bot/client.py` (the
-new, not-yet-cut-over pipeline), so it's live right away rather than waiting on that cutover and
-wording/behavior can't drift between the two. The rules text is a DRAFT template -- review and
-edit it before this goes live for real. Left unset, no rules message is posted and the role can
-only be granted manually. 212 tests passing (up from 204), 0 regressions.
+**Community role via rules-agreement gate (added 2026-12-08, per your request; mechanism switched
+from a button to a reaction later the same day -- see below for the current mechanism):** set
+`COMMUNITY_ROLE_ID` and `RULES_CHANNEL_ID`, and new members get that role only after reacting ✅ to
+a rules + basic-info message (English first, then Latvian) posted once to `RULES_CHANNEL_ID` --
+never automatically on join. *(Corrects an earlier version of this feature that granted the role
+unconditionally on join; that behavior is fully replaced, not layered on.)* Shared logic lives in
+`bot/rules.py` (the embeds, the state file), imported by both `invite_tracker.py` (what
+`signal_bot.py` actually runs today) and `bot/client.py` (the new, not-yet-cut-over pipeline), so
+it's live right away rather than waiting on that cutover and wording/behavior can't drift between
+the two. The rules text is a DRAFT template -- review and edit it before this goes live for real.
+Left unset, no rules message is posted and the role can only be granted manually.
 
 **Rules-gate button fix (fixed 2026-12-08, found in your live testing):** the first real "I Agree"
 click on the deployed bot failed with Discord's "The application didn't respond in time" --
@@ -166,7 +166,28 @@ failed" -- pointing at `defer()`'s own semantics rather than `add_roles` again. 
 passed; without it, the ack means "I'll edit the original message," which this code never does (it
 only ever sends a followup) -- so Discord showed a failure even though a followup message did go
 out. Fixed: `defer(ephemeral=True, thinking=True)`. 219 tests passing (up from 218), 0
-regressions. *(Not yet re-confirmed live -- test again once this redeploys.)*
+regressions.
+
+**Rules gate switched from a button to a reaction (changed 2026-12-08, per your request -- "Make
+it so you just have to react on it so its esier"):** after fix #2 deployed, the *exact same*
+"The application didn't respond in time" error recurred on the next live click -- the identical
+symptom fix #1 was supposed to have eliminated, despite both fixes being confirmed live. Rather
+than keep chasing a third cause in the same bug class, the whole mechanism was replaced: a button
+click is a Discord *interaction*, bound by a hard 3-second acknowledgment deadline that can fail in
+ways a member sees even when the bot's own code eventually succeeds; a raw reaction add
+(`on_raw_reaction_add`) is a plain gateway event with no such deadline at all, so there is nothing
+left in this bug class to keep debugging. `bot/rules.py`'s `RulesAgreeView`/`RULES_BUTTON_CUSTOM_ID`
+are gone, replaced by `RULES_AGREE_EMOJI` (✅) and a pure `is_agree_reaction()` helper; both
+`invite_tracker.py` and `bot/client.py` now add that emoji to the message once at post time and
+grant the role from `on_raw_reaction_add` instead of a button callback -- `agree_outcome()`, the
+actual decision logic, is unchanged, since it never depended on how the click arrived. Old
+`rules_state.json` from the button era lacks a `"mechanism"` field, so `ensure_rules_posted()`
+treats that as "not yet posted with the new mechanism" and posts one fresh reaction-based message
+on the next restart -- the old (now non-functional) button message is left in the channel and
+needs deleting by hand. 217 tests passing (down from 219 -- the button-callback tests and their
+fake-interaction harness are gone, replaced by direct `is_agree_reaction()` tests plus a
+migration-repost test), 0 regressions. *(Not yet tested live -- test the reaction once this
+redeploys.)*
 
 `/buy_vip` opens a
 private ticket channel with the Gold VIP price ($30/mo or $250/yr) and a Solana wallet address;

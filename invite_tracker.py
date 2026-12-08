@@ -8,10 +8,14 @@ map (the invite-diff trick that attributes a join only works at join time, not o
 reward already granted is never clawed back if the count later dips below threshold — only
 future reward eligibility depends on the live count.
 
-Also posts (once, ever) a rules+basic-info message with a persistent "I Agree" button
-(`bot/rules.py`, shared with `bot/client.py`) to `RULES_CHANNEL_ID` -- added 2026-12-08, per your
-request, REPLACING an earlier version of this file that granted `COMMUNITY_ROLE_ID` automatically
-on join. That role is now granted only when a member clicks the button, never on join itself.
+Also posts (once, ever) a rules+basic-info message to `RULES_CHANNEL_ID` that members react to with
+✅ to get `COMMUNITY_ROLE_ID` (`bot/rules.py`, shared with `bot/client.py`) -- added 2026-12-08, per
+your request, REPLACING an earlier version of this file that granted that role automatically on
+join, and REPLACING a same-day "I Agree" button version of the reaction gate itself: a button click
+is a Discord *interaction*, bound by a hard 3-second acknowledgment deadline, and two separate bugs
+in meeting that deadline were found and fixed in production yet the same failure kept recurring --
+pointing at something more fundamental than either fix addressed. A raw reaction add has no such
+deadline at all, so there's nothing left in this class of bug to keep chasing.
 
 Requires the privileged Server Members intent (enable it in the Discord Developer Portal).
 Runs on its own gateway connection; the betting poller runs in a separate thread.
@@ -21,19 +25,21 @@ import json
 
 import discord
 
-from bot.rules import RulesAgreeView, build_rules_embeds, load_rules_state, save_rules_state
+from bot.rules import (
+    RULES_AGREE_EMOJI, agree_outcome, build_rules_embeds, is_agree_reaction, load_rules_state,
+    save_rules_state,
+)
 
 GUILD_ID = int(os.environ["GUILD_ID"])
 INVITE_REWARD_ROLE_ID = int(os.environ["INVITE_REWARD_ROLE_ID"])
 INVITE_THRESHOLD = int(os.environ.get("INVITE_THRESHOLD", "5"))
 ANNOUNCE_CHANNEL_ID = os.environ.get("INVITE_ANNOUNCE_CHANNEL_ID")  # optional
 # Community role (added 2026-12-08, per your request): granted via the rules-agreement gate below
-# (bot/rules.py's "I Agree" button) rather than automatically on join -- independent of the
+# (reacting ✅ to the rules message) rather than automatically on join -- independent of the
 # invite-attribution/reward logic below, which only ever rewards the INVITER once they hit
-# INVITE_THRESHOLD. Optional: unset means the "I Agree" button just tells the clicker it isn't
-# configured yet.
+# INVITE_THRESHOLD. Optional: unset means reacting is a no-op.
 COMMUNITY_ROLE_ID = int(os.environ["COMMUNITY_ROLE_ID"]) if os.environ.get("COMMUNITY_ROLE_ID") else None
-# Channel the rules+button message is auto-posted to, once, ever (state tracked in
+# Channel the rules+reaction message is auto-posted to, once, ever (state tracked in
 # rules_state.json below). Optional: unset means no rules message is posted.
 RULES_CHANNEL_ID = os.environ.get("RULES_CHANNEL_ID")
 
@@ -71,13 +77,13 @@ def run_invite_bot(token):
     intents = discord.Intents.none()
     intents.guilds = True
     intents.members = True  # privileged — enable "Server Members Intent" in the dev portal
+    intents.reactions = True  # needed for on_raw_reaction_add below; not privileged
 
     client = discord.Client(intents=intents)
     cache = {}                  # invite code -> uses (snapshot)
     state = _load_state()
     counts = state["counts"]       # inviter_id (str) -> retained invite count
     invitees = state["invitees"]   # invitee_id (str) -> inviter_id credited for them
-    rules_view = RulesAgreeView(COMMUNITY_ROLE_ID)
 
     async def refresh_cache(guild):
         try:
@@ -88,11 +94,16 @@ def run_invite_bot(token):
             print("[invites] missing Manage Server permission to read invites")
 
     async def ensure_rules_posted():
-        """Posts the rules+button message to RULES_CHANNEL_ID exactly once, ever -- tracked in
-        rules_state.json so a restart never re-posts it."""
+        """Posts the rules+reaction message to RULES_CHANNEL_ID exactly once, ever -- tracked in
+        rules_state.json so a restart never re-posts it. The "mechanism" check is a one-time
+        migration: older state from the button-era gate lacks it, so the first run after this
+        change posts a fresh reaction-based message rather than treating the old one as current
+        (the old message's button no longer does anything -- delete it manually in Discord once
+        the new message is up)."""
         if not RULES_CHANNEL_ID:
             return
-        if load_rules_state(RULES_STATE_PATH).get("posted"):
+        existing = load_rules_state(RULES_STATE_PATH)
+        if existing.get("posted") and existing.get("mechanism") == "reaction":
             return
         channel = client.get_channel(int(RULES_CHANNEL_ID))
         if channel is None:
@@ -101,13 +112,17 @@ def run_invite_bot(token):
         try:
             message = await channel.send(
                 embeds=[discord.Embed.from_dict(english), discord.Embed.from_dict(latvian)],
-                view=rules_view,
             )
+            await message.add_reaction(RULES_AGREE_EMOJI)
         except discord.Forbidden:
-            print("[invites] missing permission to post rules message")
+            print("[invites] missing permission to post rules message / add its reaction")
             return
         save_rules_state(
-            {"posted": True, "channel_id": RULES_CHANNEL_ID, "message_id": message.id}, RULES_STATE_PATH,
+            {
+                "posted": True, "mechanism": "reaction",
+                "channel_id": RULES_CHANNEL_ID, "message_id": message.id,
+            },
+            RULES_STATE_PATH,
         )
 
     @client.event
@@ -115,11 +130,34 @@ def run_invite_bot(token):
         guild = client.get_guild(GUILD_ID)
         if guild:
             await refresh_cache(guild)
-        client.add_view(rules_view)  # re-register on every start so old clicks keep working
         await ensure_rules_posted()
         print(f"[invites] tracker online as {client.user} — {len(cache)} invites cached, "
               f"reward at {INVITE_THRESHOLD} -> role {INVITE_REWARD_ROLE_ID}, "
               f"rules gate -> role {COMMUNITY_ROLE_ID}")
+
+    @client.event
+    async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+        if payload.guild_id != GUILD_ID:
+            return
+        rules_message_id = load_rules_state(RULES_STATE_PATH).get("message_id")
+        is_bot = payload.member.bot if payload.member else True
+        if not is_agree_reaction(payload.message_id, rules_message_id, str(payload.emoji), is_bot):
+            return
+        guild = client.get_guild(GUILD_ID)
+        if guild is None:
+            return
+        member = payload.member or guild.get_member(payload.user_id)
+        if member is None:
+            return
+        role = guild.get_role(COMMUNITY_ROLE_ID) if COMMUNITY_ROLE_ID else None
+        already_has_role = bool(role and role in member.roles)
+        if agree_outcome(role is not None, already_has_role) != "granted":
+            return
+        try:
+            await member.add_roles(role, reason="Agreed to community rules (reaction)")
+            print(f"[invites] granted community role to {member} via rules reaction")
+        except discord.Forbidden:
+            print("[invites] missing permission/role hierarchy to assign community role")
 
     @client.event
     async def on_invite_create(invite):
