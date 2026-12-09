@@ -205,16 +205,19 @@ def format_record_embed(summary: dict, sport: str = "football") -> dict:
 
 
 def format_model_embed(summaries: list[dict], sport: str = "football") -> dict:
-    """The `/model` command: which model is currently CHAMPION for each tracked baseline family,
-    and since when -- `summaries` is whatever `bot.commands.model.model_summary` computed."""
+    """The `/model` command: which model is currently CHAMPION for each tracked baseline family in
+    each tracked competition, and since when -- `summaries` is whatever
+    `bot.commands.model.model_summary` computed. `competition_code` is optional on each summary so
+    older callers/tests without it still render (falls back to no prefix)."""
     lines = []
     for s in summaries:
+        prefix = f"{s['competition_code']} / " if s.get("competition_code") else ""
         if s.get("status") == "no champion yet":
-            lines.append(f"**{s['family']}** -- no champion yet")
+            lines.append(f"**{prefix}{s['family']}** -- no champion yet")
             continue
         metrics = ", ".join(f"{k}={v}" for k, v in s["metrics"].items()) or "no recorded metrics"
         lines.append(
-            f"**{s['family']}** -- version `{s['version']}`, champion since "
+            f"**{prefix}{s['family']}** -- version `{s['version']}`, champion since "
             f"`{s['trained_at'].strftime('%Y-%m-%d')}` ({metrics})"
         )
     return {

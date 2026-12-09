@@ -37,6 +37,15 @@ scheduler/picks.py itself reads) and only fetches per-event corners/cards odds f
 that fetch costs one real API call per EVENT rather than the one call per sport_key every other
 market rides on. Running it after the bulk fetch matters: `find_event_id` below needs the h2h
 OddsHistory rows that fetch just wrote to resolve a Fixture to The Odds API's own event id.
+
+Every big league, not just Premier League (added 2026-12-08, per your "I want every big league to
+be posted" request): `picks_generation_tick` and `weekly_retrain_tick` both loop over
+`scheduler.picks.TRACKED_COMPETITION_CODES` now, one call per competition, instead of calling
+`generate_picks_for_upcoming`/`retrain_football` once with no competition override (which always
+meant Premier League alone, scheduler/picks.py's and scheduler/retrain.py's old default). Same for
+`_upcoming_extra_market_event_refs`. A competition with no promoted champion yet (not enough
+ingested history to win its own promotion gate) simply produces no picks for that tick -- the
+same fail-safe `predict_live_match` already relies on, now exercised per-competition.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -51,7 +60,7 @@ from ingestion.football_data import football_data_source
 from ingestion.odds_api import SPORT_KEY_BY_COMPETITION_CODE, event_markets_source, football_source, ufc_source
 from logging_setup import get_logger
 from monitoring.drift import check_drift
-from scheduler.picks import DEFAULT_LEAD_WINDOW_HOURS, PRIMARY_COMPETITION_CODE, generate_picks_for_upcoming
+from scheduler.picks import DEFAULT_LEAD_WINDOW_HOURS, TRACKED_COMPETITION_CODES, generate_picks_for_upcoming
 from scheduler.retrain import retrain_football
 from scheduler.settlement import settle_pending_picks
 
@@ -72,22 +81,19 @@ def _match_day_soon(db) -> bool:
 
 def _upcoming_extra_market_event_refs(db) -> list[tuple[str, str]]:
     """`(sport_key, odds_api_event_id)` pairs for fixtures about to enter scheduler/picks.py's own
-    lead window -- scoped to `PRIMARY_COMPETITION_CODE` ("PL") since that's the only competition
-    real pick generation covers today (see scheduler/picks.py's own docstring). A fixture that
-    hasn't been linked to an odds-api event yet (no h2h rows observed close enough to its kickoff)
-    is silently skipped -- there's no event id to call the per-event endpoint with, and that's the
-    normal state for a fixture odds_api.py hasn't captured h2h for yet, never an error."""
-    sport_key = SPORT_KEY_BY_COMPETITION_CODE.get(PRIMARY_COMPETITION_CODE)
-    if sport_key is None:
-        return []
-
+    lead window -- scoped to every competition in `scheduler.picks.TRACKED_COMPETITION_CODES`, not
+    just Premier League (see that constant's own docstring for why that list, not
+    ingestion.football_data.COMPETITIONS, is the right scope here too). A fixture that hasn't been
+    linked to an odds-api event yet (no h2h rows observed close enough to its kickoff) is silently
+    skipped -- there's no event id to call the per-event endpoint with, and that's the normal state
+    for a fixture odds_api.py hasn't captured h2h for yet, never an error."""
     lead_window_hours = get_float(db, "pick_lead_window_hours", DEFAULT_LEAD_WINDOW_HOURS)
     now = datetime.now(timezone.utc)
     cutoff = now + timedelta(hours=lead_window_hours)
     fixtures = (
         db.query(Fixture)
         .filter(
-            Fixture.sport == "football", Fixture.competition_code == PRIMARY_COMPETITION_CODE,
+            Fixture.sport == "football", Fixture.competition_code.in_(TRACKED_COMPETITION_CODES),
             Fixture.status == "SCHEDULED", Fixture.kickoff_utc > now, Fixture.kickoff_utc <= cutoff,
         )
         .all()
@@ -95,6 +101,9 @@ def _upcoming_extra_market_event_refs(db) -> list[tuple[str, str]]:
 
     refs = []
     for fixture in fixtures:
+        sport_key = SPORT_KEY_BY_COMPETITION_CODE.get(fixture.competition_code)
+        if sport_key is None:
+            continue
         event_id = find_event_id(db, "football", fixture.home_name, fixture.away_name, fixture.kickoff_utc)
         if event_id is not None:
             refs.append((sport_key, event_id))
@@ -123,7 +132,9 @@ def odds_and_fixtures_tick() -> None:
 def picks_generation_tick() -> None:
     db = get_session()
     try:
-        created = generate_picks_for_upcoming(db)
+        created = []
+        for competition_code in TRACKED_COMPETITION_CODES:
+            created.extend(generate_picks_for_upcoming(db, competition_code=competition_code))
         logger.info(
             "picks generation tick complete",
             extra={"fields": {"created": len(created), "event_ids": [p.event_id for p in created]}},
@@ -148,7 +159,9 @@ def settlement_and_drift_tick() -> None:
 def weekly_retrain_tick() -> None:
     db = get_session()
     try:
-        runs = retrain_football(db)
+        runs = []
+        for competition_code in TRACKED_COMPETITION_CODES:
+            runs.extend(retrain_football(db, competition_code=competition_code))
         logger.info(
             "weekly retrain tick complete",
             extra={"fields": {"runs": [{"model_id": r.model_id, "promoted": r.promoted, "result": r.result} for r in runs]}},

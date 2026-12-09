@@ -3,6 +3,12 @@
 an already-ingested, already-scheduled fixture (not an arbitrary hypothetical pairing): looking a
 real fixture up first means the reply always carries a real kickoff time, and "no such fixture"
 is reported honestly instead of silently predicting a match that was never actually scheduled.
+
+Searches every competition in `scheduler.picks.TRACKED_COMPETITION_CODES` (added 2026-12-08, per
+your "I want every big league to be posted" request), not just Premier League -- once picks post
+for other big leagues, a user asking `/match` for one of those fixtures must find it, and the
+matched fixture's own `competition_code` (not a guessed one) is what gets passed to
+`predict_live_match`.
 """
 from __future__ import annotations
 
@@ -17,17 +23,15 @@ from bot.formatting import format_match_embed
 from db.models import Fixture
 from db.session import get_session
 from models.live import predict_live_match
-from scheduler.picks import PRIMARY_COMPETITION_CODE
+from scheduler.picks import TRACKED_COMPETITION_CODES
 
 
-def find_upcoming_fixture(
-    db: Session, competition_code: str, home_team: str, away_team: str,
-) -> Fixture | None:
+def find_upcoming_fixture(db: Session, home_team: str, away_team: str) -> Fixture | None:
     now = datetime.now(timezone.utc)
     return (
         db.query(Fixture)
         .filter(
-            Fixture.competition_code == competition_code, Fixture.status == "SCHEDULED",
+            Fixture.competition_code.in_(TRACKED_COMPETITION_CODES), Fixture.status == "SCHEDULED",
             Fixture.home_name == home_team, Fixture.away_name == away_team,
             Fixture.kickoff_utc >= now,
         )
@@ -36,16 +40,14 @@ def find_upcoming_fixture(
     )
 
 
-def build_match_reply(
-    db: Session, competition_code: str, home_team: str, away_team: str,
-) -> dict | str:
+def build_match_reply(db: Session, home_team: str, away_team: str) -> dict | str:
     """A ready embed dict, or a plain string explaining why one couldn't be built -- the caller
     decides how to send either (an embed via `discord.Embed.from_dict`, a string as plain text)."""
-    fixture = find_upcoming_fixture(db, competition_code, home_team, away_team)
+    fixture = find_upcoming_fixture(db, home_team, away_team)
     if fixture is None:
-        return f"No upcoming {competition_code} fixture found for {home_team} vs {away_team}."
+        return f"No upcoming fixture found for {home_team} vs {away_team}."
 
-    prediction = predict_live_match(db, competition_code, home_team, away_team)
+    prediction = predict_live_match(db, fixture.competition_code, home_team, away_team)
     if prediction is None:
         return (
             "Not enough data to predict this fixture yet -- either there's no champion model for "
@@ -67,7 +69,7 @@ class MatchCog(commands.Cog):
     async def match(self, interaction: discord.Interaction, home_team: str, away_team: str) -> None:
         db = get_session()
         try:
-            reply = build_match_reply(db, PRIMARY_COMPETITION_CODE, home_team, away_team)
+            reply = build_match_reply(db, home_team, away_team)
         finally:
             db.close()
 

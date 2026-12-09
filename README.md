@@ -168,6 +168,28 @@ Football's own domain blocks this session's non-browser requests with a Cloudfla
 the "Yellow Cards"/"Red Cards" stat-type strings are corroborated via secondary sources rather than
 a live response too. 260 tests passing (up from 239), 0 regressions.
 
+**Every big league, not just Premier League (added 2026-12-08, per your "I want every big league
+to be posted come on" request):** you asked why no Champions League signal had posted; pick
+generation and retraining were hard-scoped to Premier League by deliberate design
+(`PRIMARY_COMPETITION_CODE` in `scheduler/picks.py`/`scheduler/retrain.py`) since it was the only
+competition with enough backtested history so far -- not a bug or a data gap. Ingestion already
+covered La Liga, Serie A, Bundesliga, Ligue 1, Champions League, and World Cup; the real gap was
+`models/registry.py`, which had no competition column, so retraining a second league would have
+silently overwritten whichever league's champion already held that global `(sport, family)` slot.
+New `MLModel.competition_code` column (migration `766b037ad029`, backfilled from the
+`competition_code` already stashed in every existing model's `metrics` JSON) plus a
+competition-aware `get_champion`/`promote`/`rollback`/`register_model` in `models/registry.py`
+mean each tracked competition now holds its own independent champion. New
+`scheduler.picks.TRACKED_COMPETITION_CODES` (`PL, PD, SA, BL1, FL1, CL, WC`) -- a deliberately
+separate, hand-maintained list from what ingestion merely fetches, since actively retraining and
+posting real picks for a competition is a choice, not an automatic consequence of ingesting it --
+and `scheduler/jobs.py`'s pick-generation and weekly-retrain ticks now loop over that list instead
+of Premier League alone. `/model` reports one line per competition+family; `/match` now searches
+every tracked competition for the fixture you name, not just PL. A competition with too little
+history simply keeps failing its own promotion gate (same fail-safe `predict_live_match` already
+relied on for PL) -- no result is ever forced for a league that isn't ready. 272 tests passing
+(up from 260), 0 regressions.
+
 **Community role via rules-agreement gate (added 2026-12-08, per your request; mechanism switched
 from a button to a reaction later the same day -- see below for the current mechanism):** set
 `COMMUNITY_ROLE_ID` and `RULES_CHANNEL_ID`, and new members get that role only after reacting ✅ to

@@ -60,9 +60,10 @@ def _gen_history_with_corners_and_cards(n: int = 60) -> list[MatchRecord]:
     return matches
 
 
-def _promote_poisson_champion(db, alpha: float = 0.3):
+def _promote_poisson_champion(db, alpha: float = 0.3, competition_code: str = COMP):
     model = registry.register_model(
-        db, sport=SPORT, family="poisson_elo_form", version="v1", metrics={"calibration_alpha": alpha},
+        db, sport=SPORT, family="poisson_elo_form", competition_code=competition_code, version="v1",
+        metrics={"calibration_alpha": alpha},
     )
     registry.promote(db, model)
     return model
@@ -172,6 +173,21 @@ def test_skips_when_there_is_no_poisson_champion(db):
     _generous_odds(db, "Alpha", "Bravo")
 
     created = generate_picks_for_upcoming(db, sport=SPORT, competition_code=COMP)
+
+    assert created == []
+    assert db.query(Pick).count() == 0
+
+
+def test_another_competitions_champion_does_not_generate_picks_for_this_one(db):
+    """The exact production risk the competition_code column fixes: PL having a champion must
+    never let a OTHER competition (here "PD", no champion of its own yet) generate picks."""
+    history = _gen_history()
+    _insert_history(db, history)
+    _promote_poisson_champion(db, alpha=0.3, competition_code="PL")  # only PL has a champion
+    _upcoming_fixture(db)
+    _generous_odds(db, "Alpha", "Bravo")
+
+    created = generate_picks_for_upcoming(db, sport=SPORT, competition_code="PD")
 
     assert created == []
     assert db.query(Pick).count() == 0

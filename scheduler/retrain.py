@@ -13,11 +13,17 @@ sample, see PLAN.md). Retraining it weekly on the same small dataset wouldn't ch
 conclusion -- doing so automatically would just burn CPU on a result that's already known. Add it
 here once there's materially more ingested history.
 
-One competition for now (`PRIMARY_COMPETITION_CODE`): Premier League is the one with enough
-ingested history to backtest meaningfully so far (PLAN.md's Phase 2/3 reports). Retraining across
-every tracked competition, or giving the registry a per-competition dimension, is future work once
-more leagues have comparable history -- `MLModel` has no competition column today, so for now
-"the champion poisson_elo_form model" means "as retrained against PL."
+Every tracked competition now gets its own independent champion per family (added 2026-12-08, per
+your "I want every big league to be posted" request): `models/registry.py`'s `MLModel` has a real
+`competition_code` column, so `scheduler/jobs.py`'s weekly retrain tick calls
+`retrain_football(db, competition_code=code)` once per competition in `scheduler.picks`'s
+`TRACKED_COMPETITION_CODES`, not just Premier League. Nothing here forces a result for a
+competition that isn't ready yet: `load_finished_matches` returning too little history still flows
+into the same walk-forward/fit functions as before, which already fail safe (too few rows ->
+`football_logreg.fit` returns None -> discarded, same as always) -- a competition with thin
+history simply keeps losing its own promotion gate or never getting a first challenger promoted,
+exactly the same honest gate every competition already goes through, now applied per-competition
+instead of once globally.
 """
 from __future__ import annotations
 
@@ -85,10 +91,10 @@ def retrain_poisson_elo(db: Session, competition_code: str = PRIMARY_COMPETITION
     matches = load_finished_matches(db, competition_code)
     challenger_rows, fitted_alpha = football_poisson_elo.walk_forward(matches, warmup=WARMUP)
 
-    champion = registry.get_champion(db, sport, family)
+    champion = registry.get_champion(db, sport, family, competition_code)
     challenger = registry.register_model(
-        db, sport=sport, family=family, version=_version_tag(),
-        metrics={"competition_code": competition_code, "calibration_alpha": fitted_alpha},
+        db, sport=sport, family=family, competition_code=competition_code, version=_version_tag(),
+        metrics={"calibration_alpha": fitted_alpha},
         train_window_start=matches[0].date if matches else None,
         train_window_end=matches[-1].date if matches else None,
     )
@@ -114,7 +120,7 @@ def retrain_logreg(db: Session, competition_code: str = PRIMARY_COMPETITION_CODE
 
     if fitted is None:
         challenger = registry.register_model(
-            db, sport=sport, family=family, version=version, metrics={"competition_code": competition_code},
+            db, sport=sport, family=family, competition_code=competition_code, version=version, metrics={},
         )
         run = RetrainRun(model_id=challenger.id, started_at=_utcnow())
         db.add(run)
@@ -125,9 +131,9 @@ def retrain_logreg(db: Session, competition_code: str = PRIMARY_COMPETITION_CODE
     football_logreg.save(fitted, artifact_path)
     challenger_rows = football_logreg.predict_recent(matches, fitted, RECENT_WINDOW_MATCHES)
 
-    champion = registry.get_champion(db, sport, family)
+    champion = registry.get_champion(db, sport, family, competition_code)
     challenger = registry.register_model(
-        db, sport=sport, family=family, version=version, metrics={"competition_code": competition_code},
+        db, sport=sport, family=family, competition_code=competition_code, version=version, metrics={},
         train_window_start=matches[0].date if matches else None,
         train_window_end=matches[-1].date if matches else None, artifact_path=artifact_path,
     )
@@ -157,9 +163,10 @@ def retrain_logreg(db: Session, competition_code: str = PRIMARY_COMPETITION_CODE
 
 
 def retrain_football(db: Session, competition_code: str = PRIMARY_COMPETITION_CODE) -> list[RetrainRun]:
-    """Runs every tracked football baseline family's retrain + promotion-gate tick. Called weekly
-    (scheduler/jobs.py) and available for an on-demand admin trigger once Phase 5's `/admin`
-    command exists."""
+    """Runs every tracked football baseline family's retrain + promotion-gate tick for ONE
+    competition. Called weekly, once per competition in `scheduler.picks.TRACKED_COMPETITION_CODES`
+    (scheduler/jobs.py's `weekly_retrain_tick`), and available for an on-demand admin trigger once
+    Phase 5's `/admin` command exists."""
     runs = [retrain_poisson_elo(db, competition_code), retrain_logreg(db, competition_code)]
     db.commit()
     return runs

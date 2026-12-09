@@ -88,10 +88,27 @@ def test_extra_market_event_refs_skips_a_fixture_with_no_resolvable_odds_api_eve
     assert _upcoming_extra_market_event_refs(db) == []
 
 
-def test_extra_market_event_refs_ignores_fixtures_outside_the_primary_competition(db):
+def test_extra_market_event_refs_covers_every_tracked_competition_not_just_pl(db):
+    """Added 2026-12-08, per the "every big league" request -- a La Liga fixture must resolve
+    with its own sport_key (soccer_spain_la_liga), not be skipped as it was when this helper was
+    scoped to PRIMARY_COMPETITION_CODE alone."""
     now = datetime.now(timezone.utc)
     kickoff = now + timedelta(hours=1)
     db.add(_fixture(source_event_id="1", kickoff_utc=kickoff, competition_code="PD", competition_name="La Liga"))
+    db.add_all([
+        _h2h_odds_row("evt-1", "Arsenal", kickoff - timedelta(hours=1)),
+        _h2h_odds_row("evt-1", "Draw", kickoff - timedelta(hours=1)),
+        _h2h_odds_row("evt-1", "Chelsea", kickoff - timedelta(hours=1)),
+    ])
+    db.flush()
+
+    assert _upcoming_extra_market_event_refs(db) == [("soccer_spain_la_liga", "evt-1")]
+
+
+def test_extra_market_event_refs_ignores_a_competition_outside_the_tracked_list(db):
+    now = datetime.now(timezone.utc)
+    kickoff = now + timedelta(hours=1)
+    db.add(_fixture(source_event_id="1", kickoff_utc=kickoff, competition_code="XX", competition_name="Untracked"))
     db.add_all([
         _h2h_odds_row("evt-1", "Arsenal", kickoff - timedelta(hours=1)),
         _h2h_odds_row("evt-1", "Draw", kickoff - timedelta(hours=1)),

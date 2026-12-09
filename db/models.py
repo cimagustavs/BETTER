@@ -257,6 +257,11 @@ class MLModel(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     sport: Mapped[str] = mapped_column(String(16), index=True)
     family: Mapped[str] = mapped_column(String(32))  # "poisson_elo", "logreg", "mlp", "seq"
+    # Which competition this model was trained/retrained against (e.g. "PL", "PD") -- NULL for a
+    # sport with no competition dimension (UFC has no per-league registry split today). Added
+    # 2026-12-08 so each football competition can hold its own CHAMPION instead of one global
+    # champion per (sport, family); see models/registry.py's module docstring.
+    competition_code: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
     version: Mapped[str] = mapped_column(String(32))
     trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     train_window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -266,7 +271,10 @@ class MLModel(Base):
     artifact_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("sport", "family", "version", name="uq_model_sport_family_version"),
+        UniqueConstraint(
+            "sport", "family", "competition_code", "version",
+            name="uq_model_sport_family_competition_version",
+        ),
     )
 
 
