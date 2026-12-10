@@ -46,7 +46,15 @@ meant Premier League alone, scheduler/picks.py's and scheduler/retrain.py's old 
 `_upcoming_extra_market_event_refs`. A competition with no promoted champion yet (not enough
 ingested history to win its own promotion gate) simply produces no picks for that tick -- the
 same fail-safe `predict_live_match` already relies on, now exercised per-competition.
+
+Diagnostic probe (added 2026-12-10): on Railway, this container has died silently somewhere between
+alembic's migration finishing and this module's own "scheduler starting" log line -- no traceback,
+no nonzero CPU/memory ever recorded, reproduced across 4 separate fresh deploys. A bare print() right
+here, before any import that could itself hang or OOM, is the cheapest way to tell "never even started
+this file" apart from "died partway through the import chain" on the next deploy.
 """
+print("scheduler/jobs.py: module execution starting (diagnostic probe)", flush=True)
+
 from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.blocking import BlockingScheduler
