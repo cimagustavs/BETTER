@@ -75,16 +75,30 @@ did not beat the baseline) — that's the source of truth, not this file.
 `Dockerfile` + `docker-compose.yml` run the app and Postgres together. Staying on Railway (paid)
 — see `PLAN.md`'s Open Questions, item 5.
 
-This repo's Railway project builds from the `Dockerfile` (not Nixpacks), so `Procfile` isn't read
-for multi-service deploys there -- it's kept for documentation/portability only. Railway runs
-multiple processes from one repo as separate **services**, each built from the same image with its
-own **Start Command** override in that service's Settings tab. Three services total:
+This repo's Railway project builds with **Railpack** (confirmed 2026-12-10 via the Railway API;
+despite the `Dockerfile`'s presence, Railway is not building from it) and reads `Procfile`'s process
+types directly -- each becomes a separate **service**, with an optional per-service **Start Command**
+override in that service's Settings tab taking precedence over its matching `Procfile` line. Three
+services total:
 
 | Service | Start Command | Needs |
 |---|---|---|
 | `signal_bot` (existing) | `python signal_bot.py` (Dockerfile default -- no override needed) | its existing env vars, **minus** `GUILD_ID`/`INVITE_REWARD_ROLE_ID` once `bot` takes over invites (see below) |
 | `scheduler` (new) | `python -m scheduler.jobs` | `DATABASE_URL` (same Postgres as the others) + the ingestion API keys + its own Railway Volume at `/data` (for retrain's pickled model artifacts, `STATE_DIR/model_artifacts/` -- self-contained to this service, doesn't need to be shared) |
 | `bot` (new) | `python -m bot.client` | `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `GUILD_ID`, `FREE_PICKS_CHANNEL_ID`/`SILVER_PICKS_CHANNEL_ID`/`GOLD_PICKS_CHANNEL_ID` (one per `Pick.tier`, added 2026-12-10 -- a single shared channel would leak paid picks into the free channel or vice versa), `RECAP_CHANNEL_ID`, `RECAP_DAY_OF_WEEK`, `PICK_POST_INTERVAL_SECONDS`, and (since invites move here) `INVITE_REWARD_ROLE_ID`, `INVITE_THRESHOLD`, `INVITE_ANNOUNCE_CHANNEL_ID` |
+
+**Migrations are never part of any service's Start Command.** Apply them as a one-off step --
+`railway run alembic upgrade head` (CLI) or the dashboard's one-off command against the `scheduler`
+or `bot` service -- before deploying code that depends on a new migration. **Do not prepend
+`alembic upgrade head &&` to a service's Start Command on this project.** Found 2026-12-10: the
+`scheduler` service had exactly that manually set as its override, and it silently hung the
+container on every single deploy for over a day straight (0% CPU, 0 fixtures/picks ever ingested)
+-- `alembic` itself never returned control to the shell, with no traceback and no crash-loop (so
+nothing in Railway's UI flagged it as unhealthy), while `BOT` and `SPORTA ANALĪTIĶIS` -- whose Start
+Commands matched their plain `Procfile` lines with no migration step -- ran fine the whole time.
+Root cause of the alembic hang itself wasn't pinned down (removing it was the fix, not explaining
+it); if this needs revisiting, Railway's native `preDeployCommand` (a separate one-off step before
+Start Command runs, with its own timeout) is the next thing to try, untested here.
 
 **Moving invite tracking from `signal_bot.py` to `bot`** (so the two gateway connections never run
 against the same bot token at once, which would double-count every invite -- see `bot/client.py`'s
