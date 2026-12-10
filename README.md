@@ -84,7 +84,7 @@ own **Start Command** override in that service's Settings tab. Three services to
 |---|---|---|
 | `signal_bot` (existing) | `python signal_bot.py` (Dockerfile default -- no override needed) | its existing env vars, **minus** `GUILD_ID`/`INVITE_REWARD_ROLE_ID` once `bot` takes over invites (see below) |
 | `scheduler` (new) | `python -m scheduler.jobs` | `DATABASE_URL` (same Postgres as the others) + the ingestion API keys + its own Railway Volume at `/data` (for retrain's pickled model artifacts, `STATE_DIR/model_artifacts/` -- self-contained to this service, doesn't need to be shared) |
-| `bot` (new) | `python -m bot.client` | `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `GUILD_ID`, `PICKS_CHANNEL_ID`, `RECAP_CHANNEL_ID`, `RECAP_DAY_OF_WEEK`, `PICK_POST_INTERVAL_SECONDS`, and (since invites move here) `INVITE_REWARD_ROLE_ID`, `INVITE_THRESHOLD`, `INVITE_ANNOUNCE_CHANNEL_ID` |
+| `bot` (new) | `python -m bot.client` | `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `GUILD_ID`, `FREE_PICKS_CHANNEL_ID`/`SILVER_PICKS_CHANNEL_ID`/`GOLD_PICKS_CHANNEL_ID` (one per `Pick.tier`, added 2026-12-10 -- a single shared channel would leak paid picks into the free channel or vice versa), `RECAP_CHANNEL_ID`, `RECAP_DAY_OF_WEEK`, `PICK_POST_INTERVAL_SECONDS`, and (since invites move here) `INVITE_REWARD_ROLE_ID`, `INVITE_THRESHOLD`, `INVITE_ANNOUNCE_CHANNEL_ID` |
 
 **Moving invite tracking from `signal_bot.py` to `bot`** (so the two gateway connections never run
 against the same bot token at once, which would double-count every invite -- see `bot/client.py`'s

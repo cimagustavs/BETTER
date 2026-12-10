@@ -24,10 +24,10 @@ def _fixture(db, event_id="fd-1", home="Arsenal", away="Chelsea"):
     return fixture
 
 
-def _pick(db, event_id="fd-1", market="home_win", discord_message_id=None):
+def _pick(db, event_id="fd-1", market="home_win", discord_message_id=None, tier="silver"):
     pick = Pick(
         sport=SPORT, event_id=event_id, market=market, model_prob=0.55, book_price=2.0,
-        book_name="pinnacle", edge=0.05, kelly_stake=0.02, tier="silver",
+        book_name="pinnacle", edge=0.05, kelly_stake=0.02, tier=tier,
         discord_message_id=discord_message_id,
     )
     db.add(pick)
@@ -88,11 +88,14 @@ class _FakeGuild:
 
 
 class _FakeBot:
-    def __init__(self, channel=None, guild=None):
+    def __init__(self, channel=None, guild=None, channels=None):
         self._channel = channel
         self._guild = guild
+        self._channels = channels  # optional {int channel_id: channel}, for per-tier routing tests
 
     def get_channel(self, channel_id):
+        if self._channels is not None:
+            return self._channels.get(channel_id)
         return self._channel
 
     def get_guild(self, guild_id):
@@ -111,9 +114,9 @@ def test_unposted_picks_excludes_already_posted(db):
 
 
 def test_post_due_picks_sends_an_embed_and_marks_the_pick_posted(db, monkeypatch):
-    monkeypatch.setattr("bot.client.PICKS_CHANNEL_ID", "123")
+    monkeypatch.setattr("bot.client.PICKS_CHANNEL_IDS", {"silver": "123"})
     _fixture(db)
-    pick = _pick(db, market="home_win")
+    pick = _pick(db, market="home_win", tier="silver")
     channel = _FakeChannel()
     bot = _FakeBot(channel)
 
@@ -130,9 +133,9 @@ def test_post_due_picks_sends_an_embed_and_marks_the_pick_posted(db, monkeypatch
 
 
 def test_post_due_picks_is_a_noop_without_a_configured_channel(db, monkeypatch):
-    monkeypatch.setattr("bot.client.PICKS_CHANNEL_ID", None)
+    monkeypatch.setattr("bot.client.PICKS_CHANNEL_IDS", {"silver": None})
     _fixture(db)
-    _pick(db)
+    _pick(db, tier="silver")
 
     n = asyncio.run(post_due_picks(_FakeBot(_FakeChannel()), db))
 
@@ -140,13 +143,46 @@ def test_post_due_picks_is_a_noop_without_a_configured_channel(db, monkeypatch):
 
 
 def test_post_due_picks_is_a_noop_when_the_channel_is_not_cached(db, monkeypatch):
-    monkeypatch.setattr("bot.client.PICKS_CHANNEL_ID", "123")
+    monkeypatch.setattr("bot.client.PICKS_CHANNEL_IDS", {"silver": "123"})
     _fixture(db)
-    _pick(db)
+    _pick(db, tier="silver")
 
     n = asyncio.run(post_due_picks(_FakeBot(None), db))
 
     assert n == 0
+
+
+def test_post_due_picks_routes_each_tier_to_its_own_channel(db, monkeypatch):
+    monkeypatch.setattr(
+        "bot.client.PICKS_CHANNEL_IDS", {"free": "111", "silver": "222", "gold": "333"},
+    )
+    _fixture(db)
+    _pick(db, event_id="fd-1", market="home_win", tier="free")
+    _pick(db, event_id="fd-1", market="draw", tier="silver")
+    _pick(db, event_id="fd-1", market="away_win", tier="gold")
+    free_channel, silver_channel, gold_channel = _FakeChannel(), _FakeChannel(), _FakeChannel()
+    bot = _FakeBot(channels={111: free_channel, 222: silver_channel, 333: gold_channel})
+
+    n = asyncio.run(post_due_picks(bot, db))
+
+    assert n == 3
+    assert len(free_channel.sent) == 1
+    assert len(silver_channel.sent) == 1
+    assert len(gold_channel.sent) == 1
+
+
+def test_post_due_picks_skips_a_tier_with_no_channel_but_still_posts_the_others(db, monkeypatch):
+    monkeypatch.setattr("bot.client.PICKS_CHANNEL_IDS", {"free": None, "silver": "222", "gold": None})
+    _fixture(db)
+    _pick(db, event_id="fd-1", market="home_win", tier="free")
+    _pick(db, event_id="fd-1", market="draw", tier="silver")
+    silver_channel = _FakeChannel()
+    bot = _FakeBot(channels={222: silver_channel})
+
+    n = asyncio.run(post_due_picks(bot, db))
+
+    assert n == 1
+    assert len(silver_channel.sent) == 1
 
 
 def test_post_weekly_recap_sends_an_embed_with_a_chart_file(db, monkeypatch):

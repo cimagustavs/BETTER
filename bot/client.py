@@ -64,7 +64,19 @@ STATE_DIR = os.environ.get("STATE_DIR", "/data")
 INVITE_STATE_PATH = os.path.join(STATE_DIR, "invites.json")
 RULES_STATE_PATH = os.path.join(STATE_DIR, "rules_state.json")
 
-PICKS_CHANNEL_ID = os.environ.get("PICKS_CHANNEL_ID")
+# One channel per Pick.tier (added 2026-12-10): a pick never has a choice of channel, only the
+# one its own tier maps to, so a gold-confidence edge can't leak into the free channel (or vice
+# versa) the way a single shared PICKS_CHANNEL_ID would. Each is independently optional -- a tier
+# with no channel configured just has its picks skipped, same "no-op when unset" convention as
+# every other channel-ID var above.
+FREE_PICKS_CHANNEL_ID = os.environ.get("FREE_PICKS_CHANNEL_ID")
+SILVER_PICKS_CHANNEL_ID = os.environ.get("SILVER_PICKS_CHANNEL_ID")
+GOLD_PICKS_CHANNEL_ID = os.environ.get("GOLD_PICKS_CHANNEL_ID")
+PICKS_CHANNEL_IDS = {
+    "free": FREE_PICKS_CHANNEL_ID,
+    "silver": SILVER_PICKS_CHANNEL_ID,
+    "gold": GOLD_PICKS_CHANNEL_ID,
+}
 PICK_POST_INTERVAL_SECONDS = int(os.environ.get("PICK_POST_INTERVAL_SECONDS", "60"))
 
 COMMAND_EXTENSIONS = (
@@ -98,18 +110,22 @@ def _unposted_picks(db: Session) -> list[tuple[Pick, Fixture]]:
 
 
 async def post_due_picks(bot, db: Session) -> int:
-    """Posts every unposted Pick to `PICKS_CHANNEL_ID`. Returns how many were posted -- 0 is the
-    normal "nothing new" outcome (no channel configured, channel not cached yet, or nothing
-    pending), never an error."""
-    if not PICKS_CHANNEL_ID:
-        return 0
-    channel = bot.get_channel(int(PICKS_CHANNEL_ID))
-    if channel is None:
-        logger.warning("PICKS_CHANNEL_ID not found/not cached", extra={"fields": {"channel_id": PICKS_CHANNEL_ID}})
-        return 0
-
+    """Posts every unposted Pick to its own tier's channel (`PICKS_CHANNEL_IDS[pick.tier]`) --
+    never a shared channel, so a gold-confidence pick can't leak into the free channel. Returns
+    how many were posted -- 0 is the normal "nothing new" outcome (no channel configured for that
+    tier, channel not cached yet, or nothing pending), never an error."""
     n = 0
     for pick, fixture in _unposted_picks(db):
+        channel_id = PICKS_CHANNEL_IDS.get(pick.tier)
+        if not channel_id:
+            continue
+        channel = bot.get_channel(int(channel_id))
+        if channel is None:
+            logger.warning(
+                "picks channel not found/not cached",
+                extra={"fields": {"tier": pick.tier, "channel_id": channel_id}},
+            )
+            continue
         embed_dict = format_pick_embed(
             competition_name=fixture.competition_name, home_team=fixture.home_name,
             away_team=fixture.away_name, kickoff_utc=fixture.kickoff_utc, market=pick.market,
